@@ -1,0 +1,2177 @@
+{
+  "id": "eb727731-a3ce-5ac5-9bea-57be85775d53",
+  "revision": 13,
+  "last_node_id": 55,
+  "last_link_id": 32,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "pos": [
+        -740,
+        1080
+      ],
+      "size": [
+        240,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "底模 · H3 UNet",
+      "properties": {
+        "Node name for S&R": "UNETLoader"
+      },
+      "widgets_values": [
+        "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+        "default"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 6,
+      "type": "MiniMaxH3SigmaShift",
+      "pos": [
+        -460,
+        1080
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            17
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "采样 · Sigma Shift",
+      "properties": {
+        "Node name for S&R": "MiniMaxH3SigmaShift"
+      },
+      "widgets_values": [
+        12.0,
+        3.0
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "pos": [
+        -740,
+        1150
+      ],
+      "size": [
+        240,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            2
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "文本 · Qwen3VL CLIP",
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "minimax",
+        "default"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "pos": [
+        -740,
+        1215
+      ],
+      "size": [
+        240,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            3
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "解码 · Video VAE",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3_video_vae_int8_convrot.safetensors"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "pos": [
+        -740,
+        1280
+      ],
+      "size": [
+        240,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            4
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "解码 · Audio VAE",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3_audio_vae_fp32.safetensors"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 12,
+      "type": "BunnyCombatH3",
+      "pos": [
+        -460,
+        1380
+      ],
+      "size": [
+        220,
+        80
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "plan",
+          "type": "BUNNY_COMBAT_PLAN",
+          "link": 18
+        },
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 19
+        },
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        },
+        {
+          "name": "video_vae",
+          "type": "VAE",
+          "link": 3
+        },
+        {
+          "name": "audio_vae",
+          "type": "VAE",
+          "link": 4
+        },
+        {
+          "name": "song",
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "picture_1",
+          "type": "IMAGE",
+          "link": 5
+        },
+        {
+          "name": "picture_2",
+          "type": "IMAGE",
+          "link": 6
+        },
+        {
+          "name": "picture_3",
+          "type": "IMAGE",
+          "link": 7
+        },
+        {
+          "name": "picture_4",
+          "type": "IMAGE",
+          "link": 8
+        },
+        {
+          "name": "picture_5",
+          "type": "IMAGE",
+          "link": 9
+        },
+        {
+          "name": "picture_6",
+          "type": "IMAGE",
+          "link": 10
+        },
+        {
+          "name": "picture_7",
+          "type": "IMAGE",
+          "link": 11
+        },
+        {
+          "name": "picture_8",
+          "type": "IMAGE",
+          "link": 12
+        },
+        {
+          "name": "picture_9",
+          "type": "IMAGE",
+          "link": 13
+        },
+        {
+          "name": "voice_1",
+          "type": "AUDIO",
+          "link": 14
+        },
+        {
+          "name": "voice_2",
+          "type": "AUDIO",
+          "link": 15
+        },
+        {
+          "name": "voice_3",
+          "type": "AUDIO",
+          "link": 16
+        },
+        {
+          "name": "video_1",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "video_2",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "video_audio_1",
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "video_audio_2",
+          "type": "AUDIO",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "成片路径",
+          "type": "STRING",
+          "links": [
+            20
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "BUNNY · H3 渲染核心",
+      "properties": {
+        "Node name for S&R": "BunnyCombatH3"
+      },
+      "widgets_values": [],
+      "color": "#1A3D2F",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 20,
+      "type": "LoadImage",
+      "pos": [
+        -1060,
+        1080
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "图 1 / Picture 1",
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "",
+        "image"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 21,
+      "type": "LoadImage",
+      "pos": [
+        -1060,
+        1136
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 7,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            6
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "图 2 / Picture 2",
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "",
+        "image"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 22,
+      "type": "LoadImage",
+      "pos": [
+        -1060,
+        1192
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 8,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            7
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "图 3 / Picture 3",
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "",
+        "image"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 23,
+      "type": "LoadImage",
+      "pos": [
+        -1060,
+        1248
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 9,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            8
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "图 4 / Picture 4",
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "",
+        "image"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 24,
+      "type": "LoadImage",
+      "pos": [
+        -1060,
+        1304
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 10,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            9
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "图 5 / Picture 5",
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "",
+        "image"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 25,
+      "type": "LoadImage",
+      "pos": [
+        -1060,
+        1360
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 11,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            10
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "图 6 / Picture 6",
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "",
+        "image"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 26,
+      "type": "LoadImage",
+      "pos": [
+        -1060,
+        1416
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 12,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            11
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "图 7 / Picture 7",
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "",
+        "image"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 27,
+      "type": "LoadImage",
+      "pos": [
+        -1060,
+        1472
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 13,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            12
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "图 8 / Picture 8",
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "",
+        "image"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 28,
+      "type": "LoadImage",
+      "pos": [
+        -1060,
+        1528
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 14,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            13
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "图 9 / Picture 9",
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "",
+        "image"
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 29,
+      "type": "LoadAudio",
+      "pos": [
+        -1060,
+        1600
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 15,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [
+            14
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "音 1 / Audio 1",
+      "properties": {
+        "Node name for S&R": "LoadAudio"
+      },
+      "widgets_values": [
+        "None",
+        ""
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 30,
+      "type": "LoadAudio",
+      "pos": [
+        -1060,
+        1656
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 16,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [
+            15
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "音 2 / Audio 2",
+      "properties": {
+        "Node name for S&R": "LoadAudio"
+      },
+      "widgets_values": [
+        "None",
+        ""
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 31,
+      "type": "LoadAudio",
+      "pos": [
+        -1060,
+        1712
+      ],
+      "size": [
+        220,
+        72
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 17,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [
+            16
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "音 3 / Audio 3",
+      "properties": {
+        "Node name for S&R": "LoadAudio"
+      },
+      "widgets_values": [
+        "None",
+        ""
+      ],
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 40,
+      "type": "SetNode",
+      "pos": [
+        -460,
+        1150
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 18,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "link": 17
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": []
+        }
+      ],
+      "title": "Set_H3_底模",
+      "properties": {
+        "Node name for S&R": "SetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes",
+        "previousName": "H3_底模"
+      },
+      "widgets_values": [
+        "H3_底模"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_底模"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 41,
+      "type": "GetNode",
+      "pos": [
+        -460,
+        1260
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 19,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "BUNNY_COMBAT_PLAN",
+          "type": "BUNNY_COMBAT_PLAN",
+          "links": [
+            18
+          ]
+        }
+      ],
+      "title": "Get_H3_分镜计划",
+      "properties": {
+        "Node name for S&R": "GetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes"
+      },
+      "widgets_values": [
+        "H3_分镜计划"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_分镜计划"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 42,
+      "type": "GetNode",
+      "pos": [
+        -460,
+        1320
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 20,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            19
+          ]
+        }
+      ],
+      "title": "Get_H3_预览模型",
+      "properties": {
+        "Node name for S&R": "GetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes"
+      },
+      "widgets_values": [
+        "H3_预览模型"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_预览模型"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 43,
+      "type": "SetNode",
+      "pos": [
+        -460,
+        1470
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 21,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "link": 20
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "title": "Set_H3_成片路径",
+      "properties": {
+        "Node name for S&R": "SetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes",
+        "previousName": "H3_成片路径"
+      },
+      "widgets_values": [
+        "H3_成片路径"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_成片路径"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 15,
+      "type": "BunnyCombatPack",
+      "pos": [
+        -1070,
+        30
+      ],
+      "size": [
+        1000,
+        880
+      ],
+      "flags": {},
+      "order": 22,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "场记包",
+          "type": "STRING",
+          "links": [
+            21
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "00 · 全片分段与场记包",
+      "properties": {
+        "Node name for S&R": "BunnyCombatPack"
+      },
+      "widgets_values": [
+        ""
+      ],
+      "color": "#1A3D2F",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 54,
+      "type": "SetNode",
+      "pos": [
+        -220,
+        922
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 23,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "link": 21
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "title": "Set_H3_场记包",
+      "properties": {
+        "Node name for S&R": "SetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes",
+        "previousName": "H3_场记包"
+      },
+      "widgets_values": [
+        "H3_场记包"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_场记包"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 11,
+      "type": "BunnyCombatScript",
+      "pos": [
+        70,
+        30
+      ],
+      "size": [
+        1320,
+        880
+      ],
+      "flags": {},
+      "order": 24,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "pack_in",
+          "type": "STRING",
+          "shape": 7,
+          "link": 22
+        }
+      ],
+      "outputs": [
+        {
+          "name": "分镜脚本",
+          "type": "STRING",
+          "links": [
+            23
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "01 · 素材与脚本",
+      "properties": {
+        "Node name for S&R": "BunnyCombatScript"
+      },
+      "widgets_values": [
+        ""
+      ],
+      "color": "#1A3D2F",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 55,
+      "type": "GetNode",
+      "pos": [
+        70,
+        922
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 25,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            22
+          ]
+        }
+      ],
+      "title": "Get_H3_场记包",
+      "properties": {
+        "Node name for S&R": "GetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes"
+      },
+      "widgets_values": [
+        "H3_场记包"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_场记包"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 44,
+      "type": "SetNode",
+      "pos": [
+        1220,
+        922
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 26,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "link": 23
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "title": "Set_H3_分镜脚本",
+      "properties": {
+        "Node name for S&R": "SetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes",
+        "previousName": "H3_分镜脚本"
+      },
+      "widgets_values": [
+        "H3_分镜脚本"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_分镜脚本"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 10,
+      "type": "BunnyCombatDeck",
+      "pos": [
+        70,
+        1080
+      ],
+      "size": [
+        1320,
+        760
+      ],
+      "flags": {},
+      "order": 27,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "script_in",
+          "type": "STRING",
+          "shape": 7,
+          "link": 24
+        },
+        {
+          "name": "recipe_in",
+          "type": "STRING",
+          "shape": 7,
+          "link": 25
+        }
+      ],
+      "outputs": [
+        {
+          "name": "分镜",
+          "type": "BUNNY_COMBAT_PLAN",
+          "links": [
+            26
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "H3_预览帧数",
+          "type": "INT",
+          "links": [
+            27
+          ],
+          "slot_index": 1
+        }
+      ],
+      "title": "02 · 画面规格",
+      "properties": {
+        "Node name for S&R": "BunnyCombatDeck"
+      },
+      "widgets_values": [
+        "",
+        0.8,
+        "16:9",
+        11011,
+        "{\"format\":\"BUNNY.LoRA/1\",\"name\":\"BUNNY Starter Turbo\",\"rows\":[{\"file\":\"minimax_h3_fl2v_turbo_8step_v1.2_768p_pruned_avg_rank_24_bf16.safetensors\",\"sha256\":\"77f19effc5f42df09431a3041daf326a53fa5850ea8407d82f1c235933d394fb\",\"a\":0.95,\"b\":0},{\"file\":\"minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy_resized_avg_rank_21_bf16.safetensors\",\"sha256\":\"3a069f26fbc33f377a60dc72dd9e15f2aa42aa1d1b44915fded835716672dd36\",\"a\":0,\"b\":0.5}]}",
+        "固定 Fixed",
+        true,
+        true,
+        "5",
+        5.0,
+        ""
+      ],
+      "color": "#1A3D2F",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 45,
+      "type": "GetNode",
+      "pos": [
+        70,
+        1854
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 28,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            24
+          ]
+        }
+      ],
+      "title": "Get_H3_分镜脚本",
+      "properties": {
+        "Node name for S&R": "GetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes"
+      },
+      "widgets_values": [
+        "H3_分镜脚本"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_分镜脚本"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 46,
+      "type": "GetNode",
+      "pos": [
+        240,
+        1854
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 29,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            25
+          ]
+        }
+      ],
+      "title": "Get_H3_LoRA配方",
+      "properties": {
+        "Node name for S&R": "GetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes"
+      },
+      "widgets_values": [
+        "H3_LoRA配方"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_LoRA配方"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 47,
+      "type": "SetNode",
+      "pos": [
+        1050,
+        1854
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 30,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "BUNNY_COMBAT_PLAN",
+          "type": "BUNNY_COMBAT_PLAN",
+          "link": 26
+        }
+      ],
+      "outputs": [
+        {
+          "name": "BUNNY_COMBAT_PLAN",
+          "type": "BUNNY_COMBAT_PLAN",
+          "links": []
+        }
+      ],
+      "title": "Set_H3_分镜计划",
+      "properties": {
+        "Node name for S&R": "SetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes",
+        "previousName": "H3_分镜计划"
+      },
+      "widgets_values": [
+        "H3_分镜计划"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_分镜计划"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 48,
+      "type": "SetNode",
+      "pos": [
+        1220,
+        1854
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 31,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "INT",
+          "type": "INT",
+          "link": 27
+        }
+      ],
+      "outputs": [
+        {
+          "name": "INT",
+          "type": "INT",
+          "links": []
+        }
+      ],
+      "title": "Set_H3_预览帧数",
+      "properties": {
+        "Node name for S&R": "SetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes",
+        "previousName": "H3_预览帧数"
+      },
+      "widgets_values": [
+        "H3_预览帧数"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_预览帧数"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 13,
+      "type": "BunnyCombatLoRA",
+      "pos": [
+        1530,
+        1080
+      ],
+      "size": [
+        1220,
+        760
+      ],
+      "flags": {},
+      "order": 32,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LoRA配方",
+          "type": "STRING",
+          "links": [
+            28
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "03 · LORA配方台",
+      "properties": {
+        "Node name for S&R": "BunnyCombatLoRA"
+      },
+      "widgets_values": [
+        "{\"format\":\"BUNNY.LoRA/1\",\"name\":\"BUNNY Starter Turbo\",\"rows\":[{\"file\":\"minimax_h3_fl2v_turbo_8step_v1.2_768p_pruned_avg_rank_24_bf16.safetensors\",\"sha256\":\"77f19effc5f42df09431a3041daf326a53fa5850ea8407d82f1c235933d394fb\",\"a\":0.95,\"b\":0},{\"file\":\"minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy_resized_avg_rank_21_bf16.safetensors\",\"sha256\":\"3a069f26fbc33f377a60dc72dd9e15f2aa42aa1d1b44915fded835716672dd36\",\"a\":0,\"b\":0.5}]}"
+      ],
+      "color": "#1A3D2F",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 49,
+      "type": "SetNode",
+      "pos": [
+        2580,
+        1854
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 33,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "link": 28
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "title": "Set_H3_LoRA配方",
+      "properties": {
+        "Node name for S&R": "SetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes",
+        "previousName": "H3_LoRA配方"
+      },
+      "widgets_values": [
+        "H3_LoRA配方"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_LoRA配方"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 7,
+      "type": "ModelPreviewOverrideKJ",
+      "pos": [
+        1530,
+        30
+      ],
+      "size": [
+        1220,
+        880
+      ],
+      "flags": {},
+      "order": 34,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 29
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "preview_frames",
+          "type": "INT",
+          "widget": {
+            "name": "preview_frames"
+          },
+          "link": 30
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            31
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "04 · 实时预览 (TAEH3)",
+      "properties": {
+        "Node name for S&R": "ModelPreviewOverrideKJ"
+      },
+      "widgets_values": [
+        1024,
+        80,
+        true,
+        1,
+        8,
+        "taeh3.safetensors",
+        ""
+      ],
+      "color": "#1A3D2F",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 50,
+      "type": "GetNode",
+      "pos": [
+        1530,
+        922
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 35,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            29
+          ]
+        }
+      ],
+      "title": "Get_H3_底模",
+      "properties": {
+        "Node name for S&R": "GetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes"
+      },
+      "widgets_values": [
+        "H3_底模"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_底模"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 51,
+      "type": "GetNode",
+      "pos": [
+        1700,
+        922
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 36,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "INT",
+          "type": "INT",
+          "links": [
+            30
+          ]
+        }
+      ],
+      "title": "Get_H3_预览帧数",
+      "properties": {
+        "Node name for S&R": "GetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes"
+      },
+      "widgets_values": [
+        "H3_预览帧数"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_预览帧数"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 52,
+      "type": "SetNode",
+      "pos": [
+        2580,
+        922
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 37,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "link": 31
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": []
+        }
+      ],
+      "title": "Set_H3_预览模型",
+      "properties": {
+        "Node name for S&R": "SetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes",
+        "previousName": "H3_预览模型"
+      },
+      "widgets_values": [
+        "H3_预览模型"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_预览模型"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 14,
+      "type": "BunnyCombatPlayer",
+      "pos": [
+        2890,
+        30
+      ],
+      "size": [
+        1140,
+        880
+      ],
+      "flags": {},
+      "order": 38,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video_path",
+          "type": "STRING",
+          "link": 32
+        }
+      ],
+      "outputs": [
+        {
+          "name": "成片路径",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 0
+        }
+      ],
+      "title": "05 · 成片放映",
+      "properties": {
+        "Node name for S&R": "BunnyCombatPlayer"
+      },
+      "widgets_values": [],
+      "color": "#1A3D2F",
+      "bgcolor": "#121714"
+    },
+    {
+      "id": 53,
+      "type": "GetNode",
+      "pos": [
+        2890,
+        922
+      ],
+      "size": [
+        150,
+        32
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 39,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            32
+          ]
+        }
+      ],
+      "title": "Get_H3_成片路径",
+      "properties": {
+        "Node name for S&R": "GetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes"
+      },
+      "widgets_values": [
+        "H3_成片路径"
+      ],
+      "widgets_values_named": {
+        "Constant": "H3_成片路径"
+      },
+      "color": "#202A24",
+      "bgcolor": "#121714"
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      6,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      2,
+      0,
+      12,
+      2,
+      "CLIP"
+    ],
+    [
+      3,
+      3,
+      0,
+      12,
+      3,
+      "VAE"
+    ],
+    [
+      4,
+      4,
+      0,
+      12,
+      4,
+      "VAE"
+    ],
+    [
+      5,
+      20,
+      0,
+      12,
+      6,
+      "IMAGE"
+    ],
+    [
+      6,
+      21,
+      0,
+      12,
+      7,
+      "IMAGE"
+    ],
+    [
+      7,
+      22,
+      0,
+      12,
+      8,
+      "IMAGE"
+    ],
+    [
+      8,
+      23,
+      0,
+      12,
+      9,
+      "IMAGE"
+    ],
+    [
+      9,
+      24,
+      0,
+      12,
+      10,
+      "IMAGE"
+    ],
+    [
+      10,
+      25,
+      0,
+      12,
+      11,
+      "IMAGE"
+    ],
+    [
+      11,
+      26,
+      0,
+      12,
+      12,
+      "IMAGE"
+    ],
+    [
+      12,
+      27,
+      0,
+      12,
+      13,
+      "IMAGE"
+    ],
+    [
+      13,
+      28,
+      0,
+      12,
+      14,
+      "IMAGE"
+    ],
+    [
+      14,
+      29,
+      0,
+      12,
+      15,
+      "AUDIO"
+    ],
+    [
+      15,
+      30,
+      0,
+      12,
+      16,
+      "AUDIO"
+    ],
+    [
+      16,
+      31,
+      0,
+      12,
+      17,
+      "AUDIO"
+    ],
+    [
+      17,
+      6,
+      0,
+      40,
+      0,
+      "MODEL"
+    ],
+    [
+      18,
+      41,
+      0,
+      12,
+      0,
+      "BUNNY_COMBAT_PLAN"
+    ],
+    [
+      19,
+      42,
+      0,
+      12,
+      1,
+      "MODEL"
+    ],
+    [
+      20,
+      12,
+      0,
+      43,
+      0,
+      "STRING"
+    ],
+    [
+      21,
+      15,
+      0,
+      54,
+      0,
+      "STRING"
+    ],
+    [
+      22,
+      55,
+      0,
+      11,
+      0,
+      "STRING"
+    ],
+    [
+      23,
+      11,
+      0,
+      44,
+      0,
+      "STRING"
+    ],
+    [
+      24,
+      45,
+      0,
+      10,
+      0,
+      "STRING"
+    ],
+    [
+      25,
+      46,
+      0,
+      10,
+      1,
+      "STRING"
+    ],
+    [
+      26,
+      10,
+      0,
+      47,
+      0,
+      "BUNNY_COMBAT_PLAN"
+    ],
+    [
+      27,
+      10,
+      1,
+      48,
+      0,
+      "INT"
+    ],
+    [
+      28,
+      13,
+      0,
+      49,
+      0,
+      "STRING"
+    ],
+    [
+      29,
+      50,
+      0,
+      7,
+      0,
+      "MODEL"
+    ],
+    [
+      30,
+      51,
+      0,
+      7,
+      2,
+      "INT"
+    ],
+    [
+      31,
+      7,
+      0,
+      52,
+      0,
+      "MODEL"
+    ],
+    [
+      32,
+      53,
+      0,
+      14,
+      0,
+      "STRING"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 10,
+      "title": "00 · 全片分段与场记包",
+      "bounding": [
+        -1100,
+        -56,
+        1060,
+        1022
+      ],
+      "color": "#1E543F",
+      "font_size": 34,
+      "flags": {}
+    },
+    {
+      "id": 1,
+      "title": "01 · 素材与脚本",
+      "bounding": [
+        40,
+        -56,
+        1380,
+        1022
+      ],
+      "color": "#193E30",
+      "font_size": 34,
+      "flags": {}
+    },
+    {
+      "id": 2,
+      "title": "02 · 画面规格",
+      "bounding": [
+        40,
+        994,
+        1380,
+        906
+      ],
+      "color": "#193E30",
+      "font_size": 34,
+      "flags": {}
+    },
+    {
+      "id": 3,
+      "title": "03 · LORA配方台",
+      "bounding": [
+        1500,
+        994,
+        1280,
+        906
+      ],
+      "color": "#193E30",
+      "font_size": 34,
+      "flags": {}
+    },
+    {
+      "id": 4,
+      "title": "04 · 实时预览 (TAEH3)",
+      "bounding": [
+        1500,
+        -56,
+        1280,
+        1022
+      ],
+      "color": "#22352D",
+      "font_size": 34,
+      "flags": {}
+    },
+    {
+      "id": 5,
+      "title": "05 · 成片放映",
+      "bounding": [
+        2860,
+        -56,
+        1200,
+        1022
+      ],
+      "color": "#1E543F",
+      "font_size": 34,
+      "flags": {}
+    },
+    {
+      "id": 6,
+      "title": "后台引擎（自动托管）",
+      "bounding": [
+        -1100,
+        994,
+        1060,
+        906
+      ],
+      "color": "#1A211D",
+      "font_size": 22,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.36,
+      "offset": [
+        1160,
+        110
+      ]
+    }
+  },
+  "version": 0.4
+}

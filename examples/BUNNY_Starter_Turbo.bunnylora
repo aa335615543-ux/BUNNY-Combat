@@ -1,0 +1,18 @@
+{
+  "format": "BUNNY.LoRA/1",
+  "name": "BUNNY Starter Turbo",
+  "rows": [
+    {
+      "file": "minimax_h3_fl2v_turbo_8step_v1.2_768p_pruned_avg_rank_24_bf16.safetensors",
+      "sha256": "77f19effc5f42df09431a3041daf326a53fa5850ea8407d82f1c235933d394fb",
+      "a": 0.95,
+      "b": 0
+    },
+    {
+      "file": "minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy_resized_avg_rank_21_bf16.safetensors",
+      "sha256": "3a069f26fbc33f377a60dc72dd9e15f2aa42aa1d1b44915fded835716672dd36",
+      "a": 0,
+      "b": 0.5
+    }
+  ]
+}
