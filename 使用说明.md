@@ -4,7 +4,7 @@
 
 BUNNY Combat 是面向 MiniMax H3 的 ComfyUI 自定义节点与工作流。把每次调好的 LoRA 配比、镜头提示词、参考素材和切镜/续接设置做成可复用的生产资产，而不是每次从头编辑节点。适用于武戏、动漫、文戏以及多段叙事视频。
 
-[English](README_EN.md)
+[English](README_EN.md) | [下载配套 Skill ZIP](https://github.com/aa335615543-ux/BUNNY-Combat/raw/refs/heads/main/skills/bunny-pack-universal-skill.zip)
 
 **联合创作：[四只兔子 / FourBunny](https://space.bilibili.com/49344623) × [北川疯_BCFeng](https://space.bilibili.com/13295626)**
 
@@ -34,7 +34,11 @@ BUNNY Combat 是面向 MiniMax H3 的 ComfyUI 自定义节点与工作流。把�
 
 ## 附赠：BUNNY Pack Universal Skill v1.1.0
 
-通过 [bunny-pack Skill](skills/bunny-pack/SKILL.md)，具备文件操作能力的 AI 智能体可将多段提示词、各段专属参考图/音频、时长、CUT/CONTINUE、独立 LoRA 配方打包为 .bunnypack.zip，直接导入 00 场记包节点。自动校验图片/音频引用编号、按 SHA-256 去重重复素材；打包器仅依赖 Python 3 标准库，无需第三方包或外部 API。支持 JSON 清单、分段目录和全片脚本三种输入方式。安装：将 skills/bunny-pack 放入支持 Agent Skills 的智能体技能目录，再按 SKILL.md 使用。
+**[点击下载 BUNNY Pack Skill（ZIP）](https://github.com/aa335615543-ux/BUNNY-Combat/raw/refs/heads/main/skills/bunny-pack-universal-skill.zip)**
+
+下载后无需手动解压，直接将 ZIP 拖入支持 Skill 的智能体，并告诉它「安装这个 Skill」。随后即可让智能体将各段提示词、专属参考图/音频、时长、CUT/CONTINUE 和独立 LoRA 配方打包为 `.bunnypack.zip`，直接导入工作流的 00 场记包节点。
+
+内置自动去重、素材引用完整性校验；打包器仅依赖 Python 3 标准库，无需第三方包或外部 API。
 
 ## 安装
 1. 将整个仓库置于 `ComfyUI/custom_nodes/BUNNY_Combat/`（ZIP 解压后保持 __init__.py、recipe.py、default.json 和 web/ 同级；若从 GitHub clone，仓库目录即该节点）。

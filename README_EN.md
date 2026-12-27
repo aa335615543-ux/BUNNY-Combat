@@ -4,7 +4,7 @@
 
 BUNNY Combat is a ComfyUI custom-node suite and workflow for MiniMax H3. Build reusable video-production assets out of LoRA combinations, shot prompts, references, and cut/continuation settings. Suitable for action sequences, animation, dialogue, and multi-shot storytelling.
 
-[中文](README.md)
+[中文](README.md) | [Download companion Skill ZIP](https://github.com/aa335615543-ux/BUNNY-Combat/raw/refs/heads/main/skills/bunny-pack-universal-skill.zip)
 
 **Co-created by [FourBunny / 四只兔子](https://space.bilibili.com/49344623) × [北川疯_BCFeng](https://space.bilibili.com/13295626)**
 
@@ -34,7 +34,11 @@ BUNNY Combat is a ComfyUI custom-node suite and workflow for MiniMax H3. Build r
 
 ## Included: BUNNY Pack Universal Skill v1.1.0
 
-The [bunny-pack Skill](skills/bunny-pack/SKILL.md) enables file-capable AI agents to bundle shot prompts, per-shot image/audio references, durations, CUT/CONTINUE modes and independent LoRA recipe bindings into .bunnypack.zip scene packs for direct import in panel 00. It validates reference indices and deduplicates shared assets by SHA-256. The packager uses only the Python 3 standard library, without third-party packages or external API calls. It accepts a JSON manifest, organized shot folders or a multi-shot script. Install skills/bunny-pack in the skill directory of your compatible AI agent and follow SKILL.md.
+**[Download BUNNY Pack Skill (ZIP)](https://github.com/aa335615543-ux/BUNNY-Combat/raw/refs/heads/main/skills/bunny-pack-universal-skill.zip)**
+
+No manual extraction needed. Drag the downloaded ZIP into your compatible skill-capable AI agent and ask it to install the Skill. Then have the agent package your shot prompts, per-shot image/audio references, durations, CUT/CONTINUE modes, and LoRA recipe bindings into a `.bunnypack.zip` for direct import in panel 00.
+
+The packager validates reference indices, deduplicates shared assets by SHA-256, and uses only the Python 3 standard library, with no third-party packages or external API calls.
 
 ## Installation
 1. Clone or extract this folder into `ComfyUI/custom_nodes/BUNNY_Combat/` (keep __init__.py, recipe.py, default.json and web/ together).

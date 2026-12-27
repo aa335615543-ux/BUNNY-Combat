@@ -1,4 +1,0 @@
-interface:
-  display_name: "BUNNY智能体场记包（全平台通用）"
-  short_description: "将多段提示词与每段独立的参考图/音频一键校验去重并打包为 ComfyUI 可直拖自动分工的 .bunnypack.zip"
-  default_prompt: "使用 $bunny-pack 将各段视频提示词与对应参考图、音频打包为 .bunnypack.zip 场记包。"
