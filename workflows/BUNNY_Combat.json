@@ -1,8 +1,8 @@
 {
   "id": "eb727731-a3ce-5ac5-9bea-57be85775d53",
-  "revision": 13,
-  "last_node_id": 55,
-  "last_link_id": 32,
+  "revision": 14,
+  "last_node_id": 56,
+  "last_link_id": 33,
   "nodes": [
     {
       "id": 1,
@@ -360,7 +360,7 @@
         "collapsed": true
       },
       "order": 6,
-      "mode": 0,
+      "mode": 4,
       "inputs": [],
       "outputs": [
         {
@@ -404,7 +404,7 @@
         "collapsed": true
       },
       "order": 7,
-      "mode": 0,
+      "mode": 4,
       "inputs": [],
       "outputs": [
         {
@@ -773,7 +773,7 @@
         "Node name for S&R": "LoadAudio"
       },
       "widgets_values": [
-        "None",
+        "",
         ""
       ],
       "color": "#202A24",
@@ -811,7 +811,7 @@
         "Node name for S&R": "LoadAudio"
       },
       "widgets_values": [
-        "None",
+        "",
         ""
       ],
       "color": "#202A24",
@@ -849,7 +849,7 @@
         "Node name for S&R": "LoadAudio"
       },
       "widgets_values": [
-        "None",
+        "",
         ""
       ],
       "color": "#202A24",
@@ -1000,7 +1000,7 @@
         {
           "name": "STRING",
           "type": "STRING",
-          "link": 20
+          "link": 33
         }
       ],
       "outputs": [
@@ -1284,12 +1284,12 @@
       },
       "widgets_values": [
         "",
-        0.8,
+        0.4,
         "16:9",
         11011,
         "{\"format\":\"BUNNY.LoRA/1\",\"name\":\"BUNNY Starter Turbo\",\"rows\":[{\"file\":\"minimax_h3_fl2v_turbo_8step_v1.2_768p_pruned_avg_rank_24_bf16.safetensors\",\"sha256\":\"77f19effc5f42df09431a3041daf326a53fa5850ea8407d82f1c235933d394fb\",\"a\":0.95,\"b\":0},{\"file\":\"minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy_resized_avg_rank_21_bf16.safetensors\",\"sha256\":\"3a069f26fbc33f377a60dc72dd9e15f2aa42aa1d1b44915fded835716672dd36\",\"a\":0,\"b\":0.5}]}",
         "固定 Fixed",
-        true,
+        false,
         true,
         "5",
         5.0,
@@ -1495,7 +1495,8 @@
       ],
       "title": "03 · LORA配方台",
       "properties": {
-        "Node name for S&R": "BunnyCombatLoRA"
+        "Node name for S&R": "BunnyCombatLoRA",
+        "bcMuted": {}
       },
       "widgets_values": [
         "{\"format\":\"BUNNY.LoRA/1\",\"name\":\"BUNNY Starter Turbo\",\"rows\":[{\"file\":\"minimax_h3_fl2v_turbo_8step_v1.2_768p_pruned_avg_rank_24_bf16.safetensors\",\"sha256\":\"77f19effc5f42df09431a3041daf326a53fa5850ea8407d82f1c235933d394fb\",\"a\":0.95,\"b\":0},{\"file\":\"minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy_resized_avg_rank_21_bf16.safetensors\",\"sha256\":\"3a069f26fbc33f377a60dc72dd9e15f2aa42aa1d1b44915fded835716672dd36\",\"a\":0,\"b\":0.5}]}"
@@ -1810,6 +1811,50 @@
       },
       "color": "#202A24",
       "bgcolor": "#121714"
+    },
+    {
+      "id": 56,
+      "type": "BunnyCombatMemoryClean",
+      "pos": [
+        -220,
+        1380
+      ],
+      "size": [
+        220,
+        76
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video_path",
+          "type": "STRING",
+          "link": 20
+        }
+      ],
+      "outputs": [
+        {
+          "name": "成片路径",
+          "type": "STRING",
+          "links": [
+            33
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "🧹 显存与内存清理",
+      "properties": {
+        "Node name for S&R": "BunnyCombatMemoryClean"
+      },
+      "widgets_values": [
+        true,
+        true
+      ],
+      "color": "#1A3D2F",
+      "bgcolor": "#121714"
     }
   ],
   "links": [
@@ -1969,7 +2014,7 @@
       20,
       12,
       0,
-      43,
+      56,
       0,
       "STRING"
     ],
@@ -2066,6 +2111,14 @@
       53,
       0,
       14,
+      0,
+      "STRING"
+    ],
+    [
+      33,
+      56,
+      0,
+      43,
       0,
       "STRING"
     ]

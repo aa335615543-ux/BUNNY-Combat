@@ -26,7 +26,6 @@ def validate(d):
         a,b=row.get('a'),row.get('b')
         if any(type(x) not in (int,float) or not -100<=x<=100 for x in (a,b)):raise ValueError(f'第 {j} 行两采权重必须在 -100 到 100 之间')
         clean.append(dict(file=name,sha256=sha,a=a,b=b))
-    if not all(any(row[k] for row in clean) for k in 'ab'):raise ValueError('每一采至少启用一个 LoRA')
     return dict(format=FORMAT,name=title.strip(),rows=clean)
 
 def files():
@@ -104,7 +103,7 @@ def distribution(data):
     with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED) as z:
         z.writestr('BUNNY_Combat.json',json.dumps(graph,ensure_ascii=False,indent=2,allow_nan=False))
         z.writestr('LoRA.json',json.dumps(d,ensure_ascii=False,indent=2))
-        for path in ['__init__.py','recipe.py','使用说明.md','README.md','README_EN.md','web/combat.js','web/bunny_i18n.js']:
+        for path in ['__init__.py','recipe.py','使用说明.md','web/combat.js']:
             z.write(BASE/path,'custom_nodes/BUNNY_Combat/'+path)
         z.writestr('custom_nodes/BUNNY_Combat/default.json',json.dumps(d,ensure_ascii=False,indent=2))
         z.write(BASE/'使用说明.md','使用说明.md')

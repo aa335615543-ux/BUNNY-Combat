@@ -1,0 +1,107 @@
+{
+  "package_name": "BUNNY_Combat",
+  "version": "3.5.1-SafeReroll",
+  "comfyui_core_requirement": {
+    "python_module": "comfy_extras.nodes_minimax_h3",
+    "recommended_version": ">=0.44.0",
+    "core_nodes": [
+      "UNETLoader",
+      "CLIPLoader",
+      "VAELoader",
+      "LoadImage",
+      "LoadAudio",
+      "MiniMaxH3SigmaShift"
+    ]
+  },
+  "python_dependencies": [
+    "psutil",
+    "safetensors",
+    "aiohttp"
+  ],
+  "system_binaries": [
+    "ffmpeg"
+  ],
+  "required_custom_nodes": [
+    {
+      "name": "ComfyUI-KJNodes",
+      "repo_url": "https://github.com/kijai/ComfyUI-KJNodes.git",
+      "folder_hints": [
+        "ComfyUI-KJNodes",
+        "comfyui-kjnodes"
+      ],
+      "required_node_classes": [
+        "SetNode",
+        "GetNode",
+        "ModelPreviewOverrideKJ"
+      ],
+      "reason": "工作流无线跳线 (SetNode/GetNode) 与 04 实时预览面板 (ModelPreviewOverrideKJ) 硬依赖"
+    }
+  ],
+  "optional_custom_nodes": [
+    {
+      "name": "ComfyUI-H3-Motion-Context",
+      "folder_hints": [
+        "ComfyUI-H3-Motion-Context",
+        "comfyui-h3-motion-context"
+      ],
+      "node_classes": [
+        "MiniMaxH3MotionContext"
+      ],
+      "reason": "仅当分段提示词使用 @continue@ 跨段潜空间动态续接时需要；使用 @cut@ 时非必需"
+    }
+  ],
+  "models": {
+    "required_base": [
+      {
+        "slot": "底模 · H3 UNet",
+        "node_type": "UNETLoader",
+        "folder": "diffusion_models",
+        "fallback_folders": [
+          "unet"
+        ],
+        "default_file": "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+        "match_glob": "*minimax*h3*.safetensors"
+      },
+      {
+        "slot": "文本 · Qwen3VL CLIP",
+        "node_type": "CLIPLoader",
+        "folder": "text_encoders",
+        "fallback_folders": [
+          "clip"
+        ],
+        "default_file": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "match_glob": "*qwen3*minimax*h3*.safetensors"
+      },
+      {
+        "slot": "解码 · Video VAE",
+        "node_type": "VAELoader",
+        "folder": "vae",
+        "fallback_folders": [],
+        "default_file": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "match_glob": "*minimax*h3*video*vae*.safetensors"
+      },
+      {
+        "slot": "解码 · Audio VAE",
+        "node_type": "VAELoader",
+        "folder": "vae",
+        "fallback_folders": [],
+        "default_file": "minimax_h3_audio_vae_fp32.safetensors",
+        "match_glob": "*minimax*h3*audio*vae*.safetensors"
+      }
+    ],
+    "preview_vae": [
+      {
+        "slot": "04 · 实时预览 (TAEH3)",
+        "node_type": "ModelPreviewOverrideKJ",
+        "folder": "vae_approx",
+        "fallback_folders": [
+          "vae"
+        ],
+        "default_file": "taeh3.safetensors",
+        "match_glob": "*taeh3*.safetensors"
+      }
+    ],
+    "default_recipe_loras_note": "公开模板仅含两款加速 LoRA；缺失或版本不同请在配方台重新选择本地文件并核对指纹。"
+  },
+  "memory_notes": "<=16.5GiB 自动启用已安装的 MiniMaxLowVRAMAttention；每段（含缓存复用）统一卸载；AV latent/尾帧独立 CPU 存储。"
+}

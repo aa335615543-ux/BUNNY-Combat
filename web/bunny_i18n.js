@@ -1,5 +1,12 @@
 // BUNNY Combat display-only bilingual interface. No model or project data mutation.
 const labels = {
+  "🎲 重抽": "🎲 Reroll",
+  "仅重抽本段（新种子；有同项目历史时重拼完整成片）": "Reroll this shot with a new seed; reassemble when matching project history exists",
+  "仅重抽当前显示的这一段（自动换新种子并衔接上段尾帧）": "Reroll the current shot with a new seed and preceding context",
+  "所选范围完成（未重拼）": "Selected range completed (not reassembled)",
+  "范围成片": "Selected-range video",
+  "范围重抽完成（无匹配历史）": "Range reroll completed (no matching history)",
+
   "全片分段与场记包": "Shot List & Scene Packs",
   "素材与脚本": "Assets & Script",
   "画面规格": "Render Settings",

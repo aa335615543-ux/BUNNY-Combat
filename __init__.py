@@ -1,4 +1,4 @@
-"""BUNNY Combat V2.3 | local H3 sequence runner, 24 fps."""
+"""BUNNY Combat V3.5.1 | local H3 sequence runner, 24 fps; SafeReroll."""
 from pathlib import Path
 import ctypes, io, math, re, os, gc, shutil, subprocess, time, uuid, json, logging, zipfile
 import hashlib, secrets, sys, asyncio
@@ -40,9 +40,16 @@ def pcm(a, n):
     w = a["waveform"][0].float().cpu()
     if w.shape[0] == 1:
         w = w.expand(2, -1)
-    if a["sample_rate"] != 48000:
-        import torchaudio
-        w = torchaudio.functional.resample(w, a["sample_rate"], 48000)
+    sr_in = int(a["sample_rate"])
+    if sr_in != 48000 and w.shape[-1] > 0:
+        try:
+            import torchaudio
+            w = torchaudio.functional.resample(w, sr_in, 48000)
+        except Exception:
+            target_len = max(1, round(w.shape[-1] * 48000.0 / float(sr_in)))
+            w = torch.nn.functional.interpolate(
+                w.unsqueeze(0), size=target_len, mode="linear", align_corners=False
+            ).squeeze(0)
     w = w[:2, :n * 2000]
     if w.shape[-1] < n * 2000:
         w = torch.nn.functional.pad(w, (0, n * 2000 - w.shape[-1]))
@@ -124,45 +131,149 @@ def publish(root, i, n, part, progress):
     return part, acc
 
 
-def release_memory(aggressive=False):
-    gc.collect()
-    mm.soft_empty_cache()
-    if aggressive:
+def _vram_usage_gb():
+    try:
+        if torch.cuda.is_available():
+            free_b, total_b = torch.cuda.mem_get_info()
+            return round((total_b - free_b) / (1024 ** 3), 2), round(free_b / (1024 ** 3), 2)
+    except Exception:
+        pass
+    return None, None
+
+
+def _total_vram_gb():
+    try:
+        if torch.cuda.is_available():
+            _, total_b = torch.cuda.mem_get_info()
+            return total_b / (1024 ** 3)
+    except Exception:
         try:
-            ctypes.CDLL("libc.so.6").malloc_trim(0)
+            if torch.cuda.is_available():
+                return torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
         except Exception:
             pass
+    return 0.0
 
 
-def release_conditioning_vram():
-    """Release only H3 conditioning/codec weights before sampling; keep diffusion model."""
-    if not torch.cuda.is_available():
-        return
-    device = mm.get_torch_device()
-    if getattr(device, "type", None) != "cuda":
-        return
+def _clamp_ref_image(img, max_side=1536):
+    """Downscale oversized 4K/8K reference images proportionally so Qwen3VL + VideoVAE never spike OOM."""
+    if not isinstance(img, torch.Tensor) or img.ndim != 4:
+        return img
+    _, h, w, _ = img.shape
+    longest = max(h, w)
+    if longest <= max_side:
+        return img
+    scale = max_side / float(longest)
+    nh = max(64, int(round(h * scale / 2)) * 2)
+    nw = max(64, int(round(w * scale / 2)) * 2)
+    chw = img.movedim(-1, 1).float()
     try:
-        gc.collect()
-        mm.soft_empty_cache()
-        loaded = list(mm.current_loaded_models)
-        def is_aux(entry):
-            name = type(getattr(getattr(entry, "model", None), "model", None)).__name__
-            return getattr(entry, "device", None) == device and (
-                name.startswith("MiniMaxH3TEModel") or
-                name in ("MiniMaxH3VideoVAE", "MiniMaxH3AudioVAE")
-            )
-        victims = [entry for entry in loaded if is_aux(entry)]
-        if not victims:
-            return
-        keep = [entry for entry in loaded if not is_aux(entry)]
-        before = torch.cuda.mem_get_info(device)[0]
-        mm.free_memory(1e30, device, keep_loaded=keep, for_dynamic=False)
-        mm.soft_empty_cache()
-        after = torch.cuda.mem_get_info(device)[0]
-        logging.info("BUNNY auxiliary VRAM free %.2f -> %.2f GiB; preserved diffusion model",
-                     before / 2**30, after / 2**30)
+        resized = torch.nn.functional.interpolate(chw, size=(nh, nw), mode="bicubic", align_corners=False, antialias=True)
+    except TypeError:
+        resized = torch.nn.functional.interpolate(chw, size=(nh, nw), mode="bicubic", align_corners=False)
+    return resized.clamp(0.0, 1.0).movedim(1, -1).to(dtype=img.dtype).contiguous()
+
+
+def _cpu_owned_tensor(tensor, dtype=None):
+    """Own a compact CPU copy; a one-frame slice must not pin the entire decoded clip."""
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError("BUNNY continuation state must contain tensors")
+    return tensor.detach().to(device="cpu", dtype=dtype or tensor.dtype, copy=True).contiguous()
+
+
+def _offload_latent(latent):
+    """Native H3 uses Comfy NestedTensor with .cpu(); preserve all latent metadata."""
+    if not isinstance(latent, dict):
+        return latent
+    return {key: value.cpu() if isinstance(value, torch.Tensor) or getattr(value, "is_nested", False) else value
+            for key, value in latent.items()}
+
+
+def _allocator_stats():
+    try:
+        if torch.cuda.is_available():
+            return dict(allocated_mb=round(torch.cuda.memory_allocated() / 2**20, 1),
+                        reserved_mb=round(torch.cuda.memory_reserved() / 2**20, 1))
     except Exception:
-        logging.exception("BUNNY selective VRAM release failed; continuing with chunked FFN")
+        pass
+    return {}
+
+
+def purge_vram_and_ram(tag="", unload_models=True, trim_ram=True):
+    """ComfyUI 0.44~0.50+ (aimdo/cudaMallocAsync) safe memory cleaner.
+    NEVER calls internal execution hooks (cleanup_prefetch_queues / vbars_reset_watermark_limits / reset_cast_buffers)
+    mid-node, preventing `RuntimeError: aimdo memory compile error`.
+    """
+    used_before, _ = _vram_usage_gb()
+    alloc_before = _allocator_stats()
+    rss_before = round(psutil.Process().memory_info().rss / 1e6)
+    if unload_models:
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+        except Exception as exc:
+            logging.warning("[BUNNY 显存清理] %s CUDA 同步未完成: %s", tag, exc)
+        try:
+            mm.unload_all_models()
+        except Exception as exc:
+            logging.warning("[BUNNY 显存清理] %s 卸载未完成: %s", tag, exc)
+    try:
+        if hasattr(mm, "cleanup_models_gc"):
+            mm.cleanup_models_gc()
+        elif hasattr(mm, "cleanup_models"):
+            mm.cleanup_models()
+    except Exception:
+        pass
+    gc.collect()
+    try:
+        mm.soft_empty_cache(True)
+    except TypeError:
+        try:
+            mm.soft_empty_cache()
+        except Exception:
+            pass
+    except Exception:
+        pass
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+    except Exception:
+        pass
+    if trim_ram:
+        if os.name == "nt":
+            try:
+                hproc = ctypes.windll.kernel32.GetCurrentProcess()
+                ctypes.windll.kernel32.SetProcessWorkingSetSize(hproc, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+            except Exception:
+                pass
+        else:
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
+    used_after, free_after = _vram_usage_gb()
+    rss_after = round(psutil.Process().memory_info().rss / 1e6)
+    rep = dict(
+        tag=tag,
+        vram_before_gb=used_before,
+        vram_after_gb=used_after,
+        vram_free_gb=free_after,
+        ram_before_mb=rss_before,
+        ram_after_mb=rss_after,
+        allocator_before=alloc_before,
+        allocator_after=_allocator_stats(),
+    )
+    if tag:
+        logging.info(
+            "[BUNNY 显存/内存清理] %s | VRAM已用: %s -> %s GB (空闲 %s GB) | RAM: %d -> %d MB",
+            tag, used_before, used_after, free_after, rss_before, rss_after,
+        )
+    return rep
+
+
+def release_memory(aggressive=False, tag=""):
+    return purge_vram_and_ram(tag=tag, unload_models=bool(aggressive), trim_ram=bool(aggressive))
 
 
 def schedule_post_run_free():
@@ -198,6 +309,23 @@ async def engine_info(request):
     return web.json_response(capability())
 
 
+@PromptServer.instance.routes.post("/bunny-combat/v1/purge")
+async def purge_memory_route(request):
+    try:
+        q = getattr(PromptServer.instance, "prompt_queue", None)
+        if q is not None and hasattr(q, "get_current_queue"):
+            running, _ = q.get_current_queue()
+            if running:
+                return web.json_response(
+                    dict(error="当前正在渲染中（每跑完一步会自动深度清显存/内存），请勿在采样中途强卸"),
+                    status=423,
+                )
+        rep = await asyncio.to_thread(purge_vram_and_ram, "前端手动一键全清", True, True)
+        return web.json_response(dict(ok=True, report=rep))
+    except Exception as exc:
+        return web.json_response(dict(error=str(exc)), status=400)
+
+
 def stats_sol():
     cls = nodes.NODE_CLASS_MAPPINGS.get("SolAttnMiniMax")
     read = getattr(sys.modules.get(getattr(cls, "__module__", "")), "sol_attn_stats", None)
@@ -208,20 +336,25 @@ def engine_model(model, low, sol):
     def apply(name, **kw):
         cls = nodes.NODE_CLASS_MAPPINGS.get(name)
         if not cls:
-            raise ValueError("缺少节点 / Missing node  " + name)
+            if low:
+                raise ValueError("缺少节点 / Missing node  " + name)
+            return model
         out = cls.execute(model=model, **kw)
         return (out.result if hasattr(out, "result") else out)[0]
 
     if low:
         model = apply("MiniMaxLowVRAMAttention", head_chunks=8)
-    # Token-wise SwiGLU chunking bounds peak INT8 temporary allocations.
-    model = apply("MiniMaxChunkFeedForward", chunks=4, seq_threshold=2048 if low else 32768)
+    # Mathematically lossless token-chunked SwiGLU FFN: eliminates 1.5MP/2.0MP self.fc1 OOM spikes!
+    vram_gb = _total_vram_gb()
+    tight_vram = bool(low) or (0.0 < vram_gb <= 28.5)
+    if "MiniMaxChunkFeedForward" in nodes.NODE_CLASS_MAPPINGS:
+        model = apply("MiniMaxChunkFeedForward", chunks=8 if tight_vram else 4, seq_threshold=2048 if tight_vram else 4096)
     if sol:
         model = apply(
             "SolAttnMiniMax",
             selection={"selection": "adaptive tau", "tau": 1.3},
             start_percent=.2,
-            end_percent=1.0,
+            end_percent=.9,
             min_tokens=12288,
             sink_conditioning="exact_kv_and_rows",
             verbose=True,
@@ -233,25 +366,51 @@ def choose_seed(plan):
     return secrets.randbelow(2 ** 48) if plan.get("seed_mode") == "随机 Random" else int(plan["seed"])
 
 
+def _select_pack_seg_slot_ids(body, seg_assets, tag_label):
+    if not seg_assets:
+        return []
+    ids = sorted({int(k) for k in re.findall(r"<" + tag_label + r"\s+(\d+)>", str(body or ""), re.I)})
+    return ids if ids else list(range(1, len(seg_assets) + 1))
+
+
 def bind_refs(prompt, refs):
-    refs = refs.copy()
+    refs = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (refs or {}).items()}
+    prompt = str(prompt or "")
     for label, group, prefix in [("Picture", "ref_images", "ref_image"), ("Audio", "ref_audios", "ref_audio")]:
         pattern = r"<" + label + r"\s+(\d+)>"
         ids = sorted({int(k) for k in re.findall(pattern, prompt, re.I)})
+        src = refs.get(group) or {}
         if not ids:
             continue
-        src = refs.get(group, {})
+        if not src:
+            # Pure-text / zero-ref tolerance: when ALL reference nodes of this type are closed (Bypassed),
+            # strip leftover template <Picture N> / <Audio N> tags cleanly instead of crashing the run.
+            cleaned = re.sub(r"[ \t]*<" + label + r"\s+\d+>[ \t]*", " ", prompt, flags=re.I)
+            cleaned = re.sub(r" +([,.;:!?，。；：！？])", r"\1", cleaned)
+            prompt = re.sub(r" {2,}", " ", cleaned).strip()
+            refs[group] = {}
+            logging.info("[BUNNY 纯文字容错] 当前未启用任何 %s 参考素材，已自动忽略提示词中的 <%s> 标签并按纯文字模式运行", label, label)
+            continue
         missing = [k for k in ids if f"{prefix}_{k - 1}" not in src]
         if missing:
-            raise ValueError(f"请先启用对应素材 / Enable {label} {missing}")
+            raise ValueError(f"提示词引用了 <{label} {missing[0]}>，请先导入或启用对应素材槽位 {missing}（或停用全部参考按纯文字运行）")
         refs[group] = {f"{prefix}_{j}": src[f"{prefix}_{k - 1}"] for j, k in enumerate(ids)}
         prompt = re.sub(pattern, lambda m: f"<{label} {ids.index(int(m[1])) + 1}>", prompt, flags=re.I)
+    if not (refs.get("ref_videos") or {}) and re.search(r"<Video\s+\d+>", prompt, re.I):
+        cleaned_v = re.sub(r"[ \t]*<Video\s+\d+>[ \t]*", " ", prompt, flags=re.I)
+        cleaned_v = re.sub(r" +([,.;:!?，。；：！？])", r"\1", cleaned_v)
+        prompt = re.sub(r" {2,}", " ", cleaned_v).strip()
     return prompt, refs
 
 
-def render(model_a, model_b, clip, vae, av, refs, prompt, w, h, length, guide, music, seed, sg, methods, tile, overlap, carry=None):
+def render(model_a, model_b, clip, vae, av, refs, prompt, w, h, length, guide, music, seed, sg, methods, tile, overlap, carry=None, shot_no=1, low_vram=False):
     prompt, refs = bind_refs(prompt, refs)
-    pos, latent = h3.MiniMaxH3ReferenceToVideo.execute(clip, prompt, w, h, length, vae=vae, audio_vae=av, **refs).result
+    has_any_ref = any(bool(refs.get(k)) for k in ("ref_images", "ref_videos", "ref_audios"))
+    if not has_any_ref and hasattr(h3, "MiniMaxH3ImageToVideo"):
+        pos, latent = h3.MiniMaxH3ImageToVideo.execute(clip, vae, prompt, w, h, length).result
+    else:
+        pos, latent = h3.MiniMaxH3ReferenceToVideo.execute(clip, prompt, w, h, length, vae=vae, audio_vae=av, **refs).result
+    del refs
 
     if carry is not None:
         cls = nodes.NODE_CLASS_MAPPINGS["MiniMaxH3MotionContext"]
@@ -268,21 +427,43 @@ def render(model_a, model_b, clip, vae, av, refs, prompt, w, h, length, guide, m
             raise RuntimeError("请检查 Motion Context 插件的续接帧数")
         if len(result) > 2 and isinstance(result[2], dict):
             latent = result[2]
+    del carry
     if guide is not None or music is not None:
         pos = h3.MiniMaxH3AddGuide.execute(pos, latent, 0, vae, av, guide, music).result[0]
-    release_conditioning_vram()
-    for model, sigma, method, source in zip((model_a, model_b), sg, methods, (cs.Noise_RandomNoise(seed), cs.Noise_EmptyNoise())):
+    del guide, music
+    # Step 1 done -> Purge TE (25.8GB) & ref VAE pages before Pass 1 UNet loads!
+    purge_vram_and_ram(f"段{shot_no}·步1编码完成->清显存进一采", unload_models=True, trim_ram=True)
+
+    vram_gb = _total_vram_gb()
+    unload_between_passes = bool(low_vram) or (0.0 < vram_gb <= 28.5)
+    for pass_idx, (model, sigma, method, source) in enumerate(zip((model_a, model_b), sg, methods, (cs.Noise_RandomNoise(seed), cs.Noise_EmptyNoise())), 1):
         guider = cs.BasicGuider.execute(model, pos).result[0]
         latent = cs.SamplerCustomAdvanced.execute(source, guider, comfy.samplers.sampler_object(method), sigma, latent).result[0]
         del guider
+        if pass_idx == 1:
+            # On <=28GB GPUs (e.g. 24GB RTX 4090/3090), unload Pass 1 patched model cleanly to prevent dual-patch OOM spikes.
+            step2_tag = (
+                f"段{shot_no}·步2一采完成->安全卸载防爆进二采"
+                if unload_between_passes
+                else f"段{shot_no}·步2一采完成->大显存留底模热切二采"
+            )
+            purge_vram_and_ram(step2_tag, unload_models=unload_between_passes, trim_ram=False)
     del pos
+    model_a = model_b = model = None
+    # The final latent can remain GPU-resident even after all model weights are unloaded.
+    # Both native VAE decoders accept a CPU latent and transfer tiles as needed.
+    latent = _offload_latent(latent)
+    # Step 3 done -> Unload 20GB UNet completely so VideoVAE gets clean VRAM for tiled decode!
+    purge_vram_and_ram(f"段{shot_no}·步3二采完成->卸底模进视频解码", unload_models=True, trim_ram=True)
+
     net = vae.first_stage_model
     if not getattr(net, "tiling", False) or getattr(net, "noncausal", False):
         raise ValueError("需要原生 H3 时空分块 Video VAE，当前 VAE 不支持手动分块")
+    eff_tile = min(tile, 192) if (unload_between_passes and (w * h >= 921600 or length >= 121)) else tile
     old = net.tile_size, net.tile_overlap_min
     try:
-        net.tile_size, net.tile_overlap_min = tile, overlap
-        logging.info("BUNNY H3 tile=%d overlap=%d chunks=%s", tile, overlap, net.tokens_chunk_size)
+        net.tile_size, net.tile_overlap_min = eff_tile, overlap
+        logging.info("BUNNY H3 tile=%d overlap=%d chunks=%s", eff_tile, overlap, net.tokens_chunk_size)
         frames = nodes.VAEDecode().decode(vae, latent)[0].cpu()
     finally:
         net.tile_size, net.tile_overlap_min = old
@@ -295,47 +476,14 @@ def metadata(p):
     return dict(filename=p_res.name, subfolder=p_res.parent.relative_to(out_res).as_posix(), type="output")
 
 
-def completed_films():
-    """Read final files only; never expose intermediate or unrelated paths."""
-    base = Path(folder_paths.get_output_directory()).resolve() / "BUNNY_Combat"
-    records = []
-    if not base.is_dir():
-        return records
-    for d in sorted(base.iterdir(), key=lambda x: x.name, reverse=True):
-        if not re.fullmatch(r"\d{8}_\d{6}_[a-f0-9]+", d.name):
-            continue
-        try:
-            final = d / "BUNNY_FULL.mp4"
-            if d.is_symlink() or final.is_symlink() or not final.is_file() or final.stat().st_size <= 0:
-                continue
-            log = d / "run.jsonl"
-            lines = log.read_text("utf-8").splitlines()
-            status = json.loads(lines[-1])
-            if status.get("position") != status.get("count"):
-                continue
-            event = dict(final=metadata(final), status=status, run=d.name)
-            shots = sorted(d.glob("shot_*.mp4"))
-            acc = sorted(d.glob("through_*.mp4"))
-            if shots:
-                event["current"] = metadata(shots[-1])
-            if acc:
-                event["cumulative"] = metadata(acc[-1])
-            records.append(event)
-            if len(records) >= 100:
-                break
-        except (OSError, ValueError, IndexError, TypeError):
-            continue
-    return records
-
-
-@PromptServer.instance.routes.get("/bunny-combat/v1/films")
-async def films_info(request):
-    return web.json_response({"films": await asyncio.to_thread(completed_films)})
-
-
 PACK_FORMAT = "BUNNY.Pack/1"
 PACK_IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif"}
 PACK_AUD_EXTS = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"}
+TAIL_PLACEHOLDERS = {"@prev_tail", "@tail", "<prev_tail>", "prev_tail"}
+
+
+def _is_tail_placeholder(val):
+    return isinstance(val, str) and val.strip().lower() in TAIL_PLACEHOLDERS
 
 
 def _safe_stem(name):
@@ -445,7 +593,11 @@ def normalize_pack_dict(obj):
         raw_prompt = str(s.get("prompt", s.get("script", s.get("text", ""))) or "").strip()
         inline_lora, prompt = _pull_inline_lora_tag(raw_prompt)
         prompt = prompt.strip()
-        pics = [str(x).replace("\\", "/").lstrip("/") for x in (s.get("pictures") or s.get("images") or []) if str(x).strip()][:9]
+        pics = [
+            ("@prev_tail" if _is_tail_placeholder(x) else str(x).replace("\\", "/").lstrip("/"))
+            for x in (s.get("pictures") or s.get("images") or [])
+            if str(x).strip()
+        ][:9]
         auds = [str(x).replace("\\", "/").lstrip("/") for x in (s.get("audios") or s.get("voices") or []) if str(x).strip()][:3]
 
         seg_recipe = None
@@ -495,6 +647,13 @@ def normalize_pack_dict(obj):
             seg_item["recipe"] = seg_recipe
         elif lora_hint:
             seg_item["lora_hint"] = lora_hint
+        if s.get("seed") is not None:
+            try:
+                sv = int(s["seed"])
+                if 0 <= sv <= 2 ** 48:
+                    seg_item["seed"] = sv
+            except (TypeError, ValueError):
+                pass
         out_segs.append(seg_item)
     if not out_segs:
         return None
@@ -629,7 +788,7 @@ def unpack_agent_bundle(raw_bytes, filename_hint="bundle.zip"):
                 prompt_txt = entries[ak].decode("utf-8-sig").strip()
             pics_in = s.get("pictures") or s.get("images") or []
             auds_in = s.get("audios") or s.get("voices") or []
-            pics_saved = [save_entry(x) for x in pics_in[:9]]
+            pics_saved = [("@prev_tail" if _is_tail_placeholder(x) else save_entry(x)) for x in pics_in[:9]]
             auds_saved = [save_entry(x) for x in auds_in[:3]]
             seg_rec, seg_lora_name = extract_seg_lora_spec(s, f"第 {idx} 段", pack_default_lora)
             seg_entry = dict(
@@ -732,7 +891,7 @@ def _resolve_input_asset_path(rel_path):
 def _load_seg_image(rel_path):
     _, clean = _resolve_input_asset_path(rel_path)
     out = nodes.LoadImage().load_image(clean)
-    return (out.result if hasattr(out, "result") else out)[0]
+    return _clamp_ref_image((out.result if hasattr(out, "result") else out)[0])
 
 
 def _load_seg_audio(rel_path):
@@ -747,9 +906,17 @@ def _load_seg_audio(rel_path):
         if fn is not None:
             out = fn(clean)
             return (out.result if hasattr(out, "result") else out)[0]
-    import torchaudio
-    waveform, sample_rate = torchaudio.load(str(full))
-    return dict(waveform=waveform.unsqueeze(0), sample_rate=int(sample_rate))
+    try:
+        import torchaudio
+        waveform, sample_rate = torchaudio.load(str(full))
+        return dict(waveform=waveform.unsqueeze(0), sample_rate=int(sample_rate))
+    except Exception:
+        raw_pcm = subprocess.check_output(
+            ff("-i", full, "-f", "s16le", "-ac", 2, "-ar", 48000, "pipe:1"),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        wf = torch.frombuffer(bytearray(raw_pcm), dtype=torch.int16).float().div_(32767.0).reshape(-1, 2).T.unsqueeze(0).contiguous()
+        return dict(waveform=wf, sample_rate=48000)
 
 
 def timeline_from_segments(segments, default_sec, start, end, context, grid):
@@ -774,18 +941,20 @@ def timeline_from_segments(segments, default_sec, start, end, context, grid):
     end = end or len(sections)
     if not 1 <= start <= end <= len(sections):
         raise ValueError(f"分段范围 {start}-{end} 超出当前场记包总段数（共 {len(sections)} 段）")
-    at = sections[start - 2][0] if start > 1 else 0
+    total_count = len(sections)
+    at = 0
     prev = 0
-    for k in range(start - 1, end):
+    for k in range(total_count):
         target, mode, body, seg = sections[k]
-        ctx = 0 if not prev or mode == "cut" else max(x for x in (5, 22, 39, 56) if x <= min(int(context), prev))
+        ctx = 0 if not prev or mode == "cut" else max((x for x in (5, 22, 39, 56) if x <= min(int(context), prev)), default=0)
         n = target - at
-        if grid and k + 1 < end and sections[k + 1][1] != "cut":
+        if grid and k + 1 < total_count and sections[k + 1][1] != "cut":
             aligned = 5 + 17 * round((n + ctx - 5) / 17) - ctx
             if aligned >= max(6, 22 - ctx) and sections[k + 1][0] - at - aligned >= 6 and abs(n - aligned) <= min(8, n // 5):
                 n = aligned
-        length = h3.align_frame_count(max(22, n + ctx))
-        yield k + 1, at, n, ctx, length, body, seg
+        if start - 1 <= k < end:
+            length = h3.align_frame_count(max(22, n + ctx))
+            yield k + 1, at, n, ctx, length, body, seg
         at += n
         prev = n
 
@@ -941,19 +1110,21 @@ def timeline(script, seconds, bpm, start, end, context, grid):
     end = end or len(sections)
     if not 1 <= start <= end <= len(sections):
         raise ValueError("检查脚本和起止段号，留空表示跑完整脚本")
-    at = sections[start - 2][0] if start > 1 else 0
+    total_count = len(sections)
+    at = 0
     prev = 0
-    for k in range(start - 1, end):
+    for k in range(total_count):
         target, mode, body = sections[k]
-        ctx = 0 if not prev or mode == "cut" else max(x for x in (5, 22, 39, 56) if x <= min(int(context), prev))
+        ctx = 0 if not prev or mode == "cut" else max((x for x in (5, 22, 39, 56) if x <= min(int(context), prev)), default=0)
         n = target - at
         # Retime within continuous shots only. Never move a cut or the final frame.
-        if grid and k + 1 < end and sections[k + 1][1] != "cut":
+        if grid and k + 1 < total_count and sections[k + 1][1] != "cut":
             aligned = 5 + 17 * round((n + ctx - 5) / 17) - ctx
             if aligned >= max(6, 22 - ctx) and sections[k + 1][0] - at - aligned >= 6 and abs(n - aligned) <= min(8, n // 5):
                 n = aligned
-        length = h3.align_frame_count(max(22, n + ctx))
-        yield k + 1, at, n, ctx, length, body
+        if start - 1 <= k < end:
+            length = h3.align_frame_count(max(22, n + ctx))
+            yield k + 1, at, n, ctx, length, body
         at += n
         prev = n
 
@@ -991,37 +1162,47 @@ def version(path):
 
 def models_key(prompt, uid):
     kinds = {
-        "UNETLoader": ("diffusion_models", "unet_name"),
-        "CLIPLoader": ("text_encoders", "clip_name"),
-        "VAELoader": ("vae", "vae_name"),
-        "LoraLoaderModelOnly": ("loras", "lora_name"),
+        "UNETLoader": (("diffusion_models", "unet_name"),),
+        "CLIPLoader": (("text_encoders", "clip_name"),),
+        "DualCLIPLoader": (("text_encoders", "clip_name1"), ("text_encoders", "clip_name2")),
+        "VAELoader": (("vae", "vae_name"),),
+        "LoraLoader": (("loras", "lora_name"),),
+        "LoraLoaderModelOnly": (("loras", "lora_name"),),
+        "CheckpointLoaderSimple": (("checkpoints", "ckpt_name"),),
     }
-    allowed = {"MiniMaxH3SigmaShift", "MiniMaxLowVRAMAttention", "MiniMaxChunkFeedForward", "ModelPreviewOverrideKJ"}
 
-    def look(edge):
-        node = prompt[str(edge[0])]
+    def is_link(val):
+        return isinstance(val, list) and len(val) == 2 and isinstance(val[0], (str, int)) and isinstance(val[1], int)
+
+    def look(edge, stack=frozenset()):
+        nid = str(edge[0])
+        if nid in stack:
+            return ["<cycle>", nid]
+        node = prompt[nid]
         k = node["class_type"]
-        x = node["inputs"]
-        if k not in kinds and k not in allowed:
-            raise KeyError(k)
+        x = node.get("inputs") or {}
         files = []
-        if k in kinds:
-            cat, field = kinds[k]
-            files.append(version(folder_paths.get_full_path_or_raise(cat, x[field])))
+        for cat, field in kinds.get(k, ()):
+            if field in x and isinstance(x[field], str):
+                files.append(version(folder_paths.get_full_path_or_raise(cat, x[field])))
+        next_stack = stack | {nid}
         return [
             k,
             files,
             {
-                name: look(v) if isinstance(v, list) else v
-                for name, v in x.items()
+                name: look(v, next_stack) if is_link(v) else v
+                for name, v in sorted(x.items())
                 if not (k == "ModelPreviewOverrideKJ" and name == "preview_frames")
             },
         ]
 
     try:
-        return [look(prompt[str(uid)]["inputs"][i]) for i in ("model", "clip", "video_vae", "audio_vae")]
-    except (KeyError, TypeError, IndexError, ValueError, OSError, AttributeError):
-        logging.warning("BUNNY 无法核对外部模型链，本次禁用跨任务复用")
+        if not isinstance(prompt, dict) or str(uid) not in prompt:
+            raise KeyError("missing_prompt")
+        root_in = prompt[str(uid)]["inputs"]
+        return [look(root_in[i]) for i in ("model", "clip", "video_vae", "audio_vae")]
+    except (KeyError, TypeError, IndexError, ValueError, OSError, AttributeError) as exc:
+        logging.warning("BUNNY 无法核对外部模型链 (%s)，本次禁用跨任务复用", exc)
         return uuid.uuid4().hex
 
 
@@ -1071,7 +1252,11 @@ def reuse(index, parent, i, n):
 
 def refs_from(kw):
     refs = {
-        out: {f"{key}_{j - 1}": kw[f"{arg}_{j}"] for j in range(1, count + 1) if kw.get(f"{arg}_{j}") is not None}
+        out: {
+            f"{key}_{j - 1}": (_clamp_ref_image(kw[f"{arg}_{j}"]) if arg == "picture" else kw[f"{arg}_{j}"])
+            for j in range(1, count + 1)
+            if kw.get(f"{arg}_{j}") is not None
+        }
         for arg, out, key, count in [
             ("picture", "ref_images", "ref_image", 9),
             ("voice", "ref_audios", "ref_audio", 3),
@@ -1083,6 +1268,203 @@ def refs_from(kw):
         if kw.get(f"video_audio_{j}") is not None and kw.get(f"video_{j}") is None:
             raise ValueError(f"请连接 video_{j} 或断开对应的参考音频")
     return refs
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def _history_shot(row):
+    i, at, n, ctx, length, body = row[:6]
+    seg = row[6] if len(row) > 6 and isinstance(row[6], dict) else {}
+    return dict(shot=i, at=at, frames=n, context=ctx, generated=length, prompt=body,
+                pictures=list(seg.get("pictures") or []), audios=list(seg.get("audios") or []))
+
+
+def _history_manifest(rows, w, h, context, grid, global_refs, song, pack):
+    return dict(version=1, size=[w, h], context=context, grid=bool(grid),
+                title=str(pack.get("title") or "") if pack else "",
+                kind="pack" if pack else "script",
+                refs=digest(global_refs), audio=digest(song) if song else None,
+                shots=[_history_shot(row) for row in rows])
+
+
+def _select_history_run(parent, cur_root, manifest, start, end):
+    """Use one compatible complete film; never pull different shots from unrelated runs."""
+    if start == 1 and end == len(manifest["shots"]):
+        return None
+    if not parent.is_dir():
+        return None
+    runs = sorted((d for d in parent.iterdir()
+                   if d.is_dir() and not d.is_symlink() and d != cur_root
+                   and re.fullmatch(r"\d{8}_\d{6}_[a-f0-9]{10}", d.name)),
+                  key=lambda d: d.name, reverse=True)
+    for d in runs[:200]:
+        try:
+            if not (d / "BUNNY_FULL.mp4").is_file():
+                continue
+            previous = json.loads((d / "recipe.json").read_text("utf-8")).get("history_manifest")
+            if not isinstance(previous, dict):
+                # Older releases lack an identity for global reference assets. Do not guess.
+                continue
+            if any(previous.get(k) != manifest.get(k) for k in ("version", "size", "context", "grid", "kind", "title", "refs", "audio")):
+                continue
+            a, b = previous.get("shots", []), manifest["shots"]
+            if len(a) != len(b) or any(x != y for num, (x, y) in enumerate(zip(a, b), 1) if not start <= num <= end):
+                continue
+            valid = True
+            for row in a:
+                idx = int(row["shot"])
+                paths = [d / f"shot_{idx:04d}.{ext}" for ext in ("mp4", "pcm", "safetensors")]
+                if any(not p.is_file() or p.is_symlink() for p in paths) or paths[1].stat().st_size != int(row["frames"]) * 8000:
+                    valid = False
+                    break
+            if valid:
+                logging.info("[BUNNY 重抽] 已锁定同一部影片历史: %s", d.name)
+                return d
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
+def _load_latest_prev_state(parent, cur_root, prev_idx, w, h, ctx, history_root=None):
+    """When re-rolling segment k > 1 in `continue` mode, load the latest compatible tail state & canonical chain digest of segment k-1."""
+    if not parent.is_dir() or prev_idx < 1 or ctx <= 0:
+        return None, ""
+    runs = [history_root] if history_root is not None else []
+    for d in runs[:200]:
+        sf = d / f"shot_{prev_idx:04d}.safetensors"
+        if not sf.is_file() or sf.is_symlink():
+            continue
+        try:
+            rec_f = d / "recipe.json"
+            if rec_f.is_file():
+                meta = json.loads(rec_f.read_text("utf-8"))
+                if meta.get("size") != [w, h]:
+                    continue
+            st = load_file(str(sf), device="cpu")
+            if "video" in st:
+                if "audio" not in st or st["video"].numel() == 0:
+                    continue
+                pcm_f = d / f"shot_{prev_idx:04d}.pcm"
+                if pcm_f.is_file():
+                    prev_frames = pcm_f.stat().st_size // 8000
+                    if prev_frames < ctx:
+                        continue
+                logging.info("[BUNNY 单段续接] 已从 %s 载入第 %d 段 AV latent 尾帧", d.name, prev_idx)
+                return st, _file_sha256(sf)
+            elif "frames" in st:
+                if len(st["frames"]) >= ctx and tuple(st["frames"].shape[1:3]) == (h, w):
+                    logging.info("[BUNNY 单段续接] 已从 %s 载入第 %d 段像素尾帧", d.name, prev_idx)
+                    return st, _file_sha256(sf)
+        except Exception as exc:
+            logging.warning("BUNNY 跳过不可用的历史尾帧 %s (%s)", sf, exc)
+    return None, ""
+
+
+def _extract_prev_tail_image(prev_tail_frame, state, parent, cur_root, prev_idx, w, h, cur_shot_no, history_root=None):
+    """Resolve `@prev_tail` placeholder to the actual last RGB frame tensor [1, H, W, 3] of segment `prev_idx`."""
+    if isinstance(prev_tail_frame, torch.Tensor) and prev_tail_frame.ndim == 4 and len(prev_tail_frame) > 0:
+        return _clamp_ref_image(prev_tail_frame[-1:].float().cpu().contiguous())
+    if isinstance(state, dict) and "frames" in state and len(state["frames"]) > 0:
+        return _clamp_ref_image(state["frames"][-1:].float().cpu().contiguous())
+    cand_mp4s = []
+    if prev_idx >= 1:
+        local_m = cur_root / f"shot_{prev_idx:04d}.mp4"
+        if local_m.is_file():
+            cand_mp4s.append(local_m)
+        if history_root is not None:
+            m = history_root / f"shot_{prev_idx:04d}.mp4"
+            if m.is_file() and not m.is_symlink():
+                cand_mp4s.append(m)
+    frame_bytes = w * h * 3
+    for mp4_path in cand_mp4s:
+        for extra in (["-sseof", "-0.25"], []):
+            try:
+                raw = subprocess.check_output(
+                    ff(*extra, "-i", mp4_path, "-vf", f"scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if len(raw) >= frame_bytes:
+                    last_rgb = raw[-frame_bytes:]
+                    t_img = torch.frombuffer(bytearray(last_rgb), dtype=torch.uint8).float().div_(255.0).reshape(1, h, w, 3).contiguous()
+                    return _clamp_ref_image(t_img)
+            except Exception:
+                continue
+    raise ValueError(
+        f"第 {cur_shot_no} 段使用了 @prev_tail 尾帧占位，请先运行第 {max(1, prev_idx)} 段生成前置成片，或在 01 画廊替换为实拍参考图"
+    )
+
+
+def _try_reassemble_full_film(parent, cur_root, total_seg_count, w, h, final_dest, history_root=None):
+    """After a partial/single-segment reroll, splice updated shot(s) with latest sibling shots into BUNNY_FULL.mp4."""
+    if total_seg_count <= 1 or not parent.is_dir() or history_root is None:
+        return False
+    runs = [history_root] if history_root is not None else []
+    chosen = {}
+    for idx in range(1, total_seg_count + 1):
+        mp4_cur = cur_root / f"shot_{idx:04d}.mp4"
+        pcm_cur = cur_root / f"shot_{idx:04d}.pcm"
+        if mp4_cur.is_file() and pcm_cur.is_file():
+            chosen[idx] = (mp4_cur, pcm_cur)
+            continue
+        for d in runs[:200]:
+            rec_f = d / "recipe.json"
+            if rec_f.is_file():
+                try:
+                    if json.loads(rec_f.read_text("utf-8")).get("size") != [w, h]:
+                        continue
+                except Exception:
+                    continue
+            m_f = d / f"shot_{idx:04d}.mp4"
+            p_f = d / f"shot_{idx:04d}.pcm"
+            if m_f.is_file() and p_f.is_file() and p_f.stat().st_size > 0 and p_f.stat().st_size % 8000 == 0:
+                chosen[idx] = (m_f, p_f)
+                break
+        if idx not in chosen:
+            return False
+    try:
+        full_list = cur_root / "full_reassemble.ffconcat"
+        full_pcm = cur_root / "full_reassemble.pcm"
+        with full_list.open("w", encoding="ascii") as fl, full_pcm.open("wb") as fp:
+            for idx in range(1, total_seg_count + 1):
+                src_mp4, src_pcm = chosen[idx]
+                dst_mp4 = cur_root / f"shot_{idx:04d}.mp4"
+                if src_mp4 != dst_mp4 and not dst_mp4.exists():
+                    link_file(src_mp4, dst_mp4)
+                dst_pcm = cur_root / f"shot_{idx:04d}.pcm"
+                if src_pcm != dst_pcm and not dst_pcm.exists():
+                    link_file(src_pcm, dst_pcm)
+                src_sf = src_mp4.with_suffix(".safetensors")
+                dst_sf = cur_root / f"shot_{idx:04d}.safetensors"
+                if src_sf != dst_sf and src_sf.is_file() and not src_sf.is_symlink() and not dst_sf.exists():
+                    link_file(src_sf, dst_sf)
+                n_frames = src_pcm.stat().st_size // 8000
+                fl.write(f"file '{dst_mp4.name}'\nduration {n_frames / FPS:.9f}\n")
+                with src_pcm.open("rb") as sp:
+                    shutil.copyfileobj(sp, fp)
+        tmp = cur_root / "joining_full.tmp.mp4"
+        run(
+            "-copyts", "-f", "concat", "-safe", "1", "-i", full_list,
+            "-f", "s16le", "-ar", 48000, "-ac", 2, "-i", full_pcm,
+            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+            "-b:a", "256k", "-movflags", "+faststart", tmp,
+        )
+        publish_mp4(tmp, final_dest)
+        for item in (full_list, full_pcm):
+            try:
+                item.unlink(missing_ok=True)
+            except OSError:
+                pass
+        logging.info("[BUNNY 单段重抽] 已将重抽段与其余历史段落自动重拼为完整成片 (%d 段)", total_seg_count)
+        return True
+    except Exception as exc:
+        logging.warning("BUNNY 单段重拼完整成片跳过 (%s)", exc)
+        return False
 
 
 class Deck:
@@ -1268,10 +1650,17 @@ class Infinity:
             raise RuntimeError("请将 FFmpeg 加入 PATH")
         base_seed = choose_seed(plan)
         plan = dict(plan, seed=base_seed)
-        low = bool(plan.get("low_vram", False))
+        requested_low = bool(plan.get("low_vram", False))
+        vram_gb = _total_vram_gb()
+        auto_low = (0.0 < vram_gb <= 16.5 and "MiniMaxLowVRAMAttention" in nodes.NODE_CLASS_MAPPINGS)
+        low = requested_low or auto_low
+        if auto_low and not requested_low:
+            logging.info("[BUNNY 低显存] %.1f GiB 自动启用 8 组注意力分块", vram_gb)
+        elif 0.0 < vram_gb <= 16.5 and not requested_low:
+            logging.warning("[BUNNY 低显存] 未找到 MiniMaxLowVRAMAttention；仍启用分阶段卸载，但无法自动分块，请降低 MP/时长或补齐节点")
         engine = capability()
         sol = bool(plan.get("sol", False) and engine["sol"])
-        engine.update(requested=bool(plan.get("sol", False)), active=sol, low=low, base_seed=base_seed)
+        engine.update(requested=bool(plan.get("sol", False)), active=sol, low=low, low_auto=auto_low, base_seed=base_seed)
         if plan.get("sol") and not sol:
             logging.warning("BUNNY SOL unavailable, using standard attention")
         tile, overlap, crf = 256, 64, 12
@@ -1299,19 +1688,24 @@ class Infinity:
         global_refs = refs_from(kw)
         if pack_obj:
             segs = pack_obj["segments"]
-            start, end = parse_range(plan.get("shot_range", ""), len(segs))
-            shots = list(timeline_from_segments(segs, default_sec, start, end, context, grid))
+            total_seg_count = len(segs)
+            start, end = parse_range(plan.get("shot_range", ""), total_seg_count)
+            all_rows = list(timeline_from_segments(segs, default_sec, 1, total_seg_count, context, grid))
+            shots = all_rows[start - 1:end]
             # Pre-validate all segment asset paths & <Picture N>/<Audio N> tags upfront before GPU sampling!
             for i, at, n, ctx, length, body, seg in shots:
                 seg_pics = seg.get("pictures") or []
                 seg_auds = seg.get("audios") or []
                 for rp in seg_pics:
-                    _resolve_input_asset_path(rp)
+                    if not _is_tail_placeholder(rp):
+                        _resolve_input_asset_path(rp)
                 for ra in seg_auds:
                     _resolve_input_asset_path(ra)
+                has_pic_tag = bool(re.search(r"<Picture\s+\d+>", body, re.I))
+                has_aud_tag = bool(re.search(r"<Audio\s+\d+>", body, re.I))
                 dummy_refs = dict(
-                    ref_images={f"ref_image_{idx}": True for idx in range(len(seg_pics))} if seg_pics else global_refs["ref_images"],
-                    ref_audios={f"ref_audio_{idx}": True for idx in range(len(seg_auds))} if seg_auds else global_refs["ref_audios"],
+                    ref_images={f"ref_image_{idx}": True for idx in range(len(seg_pics))} if seg_pics else (global_refs["ref_images"] if has_pic_tag else {}),
+                    ref_audios={f"ref_audio_{idx}": True for idx in range(len(seg_auds))} if seg_auds else (global_refs["ref_audios"] if has_aud_tag else {}),
                     ref_videos=global_refs["ref_videos"],
                     ref_video_audios=global_refs["ref_video_audios"],
                 )
@@ -1320,7 +1714,8 @@ class Infinity:
             blocks = split_script_blocks(plan["script"])
             if not blocks:
                 raise ValueError("脚本为空，请先在导演台填写分镜提示词")
-            start, end = parse_range(plan.get("shot_range", ""), len(blocks))
+            total_seg_count = len(blocks)
+            start, end = parse_range(plan.get("shot_range", ""), total_seg_count)
             inline_seg_map = {}
             book_cache = None
             for b_idx, (b_hdr, b_part) in enumerate(blocks, 1):
@@ -1336,7 +1731,8 @@ class Infinity:
                         inline_seg_map[b_idx] = dict(recipe=matched_rec)
                     else:
                         logging.warning("BUNNY 第 %d 段未在配方库找到 LoRA「%s」，已回退跟随全局配方", b_idx, b_lora)
-            shots = [(*row, inline_seg_map.get(row[0])) for row in timeline(plan["script"], default_sec, 120., start, end, context, grid)]
+            all_rows = [(*row, inline_seg_map.get(row[0])) for row in timeline(plan["script"], default_sec, 120., 1, total_seg_count, context, grid)]
+            shots = all_rows[start - 1:end]
             for row in shots:
                 bind_refs(row[5], global_refs)
 
@@ -1367,13 +1763,17 @@ class Infinity:
         cache = parent / "index"
         cache.mkdir(exist_ok=True)
         sig = [[round(x, 8) for x in t.tolist()] for t in sg]
-        common = digest(["combat.3.vram2.sol02-10", low, sol, engine["kitchen"], models_key(prompt, unique_id), methods, sig, w, h, tile, overlap, crf, context, grid])
+        common = digest(["combat.3.5.1", low, sol, engine["kitchen"], models_key(prompt, unique_id), methods, sig, w, h, tile, overlap, crf, context, grid])
+        history_manifest = _history_manifest(all_rows, w, h, context, grid, global_refs, song, pack_obj)
+        history_root = _select_history_run(parent, root, history_manifest, start, end)
         atomic(root / "LoRA.json", global_recipe)
         atomic(
             root / "recipe.json",
             dict(
                 engine=engine,
                 plan=plan,
+                history_manifest=history_manifest,
+                history_source=history_root.name if history_root else None,
                 timing=timing,
                 context=context,
                 tile=tile,
@@ -1396,20 +1796,49 @@ class Infinity:
             ),
         )
         notify(unique_id, dict(reset=True, count=len(shots), base_seed=base_seed))
+        is_partial_range = (start > 1 or end < total_seg_count)
+        force_reroll = bool(str(plan.get("shot_range", "") or "").strip())
+        reroll_salt = secrets.randbelow(2 ** 47 - 1) + 1 if force_reroll else 0
+        if is_partial_range and history_root is None:
+            logging.warning("[BUNNY 重抽] 未找到同项目完整历史；仅生成所选范围，不拼接外部影片。旧版本历史请先在本版重建完整成片。")
         total = hits = 0
         state = None
+        prev_tail_frame = None
         base_engine = None
         models = None
         active_stacks = None
         chain = ""
         refhash = {}
+        frames = latent = audio = guide_audio = active_refs = carry = guide = voice = None
         try:
             for j, (i, at, n, ctx, length, body, seg) in enumerate(shots, 1):
                 nodes.before_node_execution()
+                if j > 1:
+                    # Also covers cache-hit segments and CONTINUE, after previous temporaries have left scope.
+                    purge_vram_and_ram(f"段{i}·续接前显存检查与缓存释放", unload_models=False, trim_ram=False)
                 if not ctx:
                     state = None
-                keep = max(x for x in (5, 22, 39, 56) if x <= min(int(context), n))
-                seed = plan["seed"] + i - 1
+                elif j == 1 and state is None and i > 1:
+                    # Single-segment / partial-range reroll starting at shot i > 1: restore tail context & canonical chain of shot i-1!
+                    prev_st, prev_chain = _load_latest_prev_state(parent, root, i - 1, w, h, ctx, history_root)
+                    if prev_st is not None:
+                        state = prev_st
+                        chain = prev_chain
+                    else:
+                        logging.warning("[BUNNY 单段重抽] 未找到第 %d 段兼容历史尾帧，第 %d 段自动以切镜模式生成", i - 1, i)
+                        ctx = 0
+                        length = h3.align_frame_count(max(22, n))
+                if j == 1 and i > 1 and not chain and history_root is not None:
+                    prev_check = history_root / f"shot_{i - 1:04d}.safetensors"
+                    if prev_check.is_file() and not prev_check.is_symlink():
+                        chain = _file_sha256(prev_check)
+                keep = max((x for x in (5, 22, 39, 56) if x <= min(int(context), n)), default=min(5, max(1, n)))
+                if isinstance(seg, dict) and seg.get("seed") is not None:
+                    seed = int(seg["seed"])
+                else:
+                    seed = plan["seed"] + i - 1
+                if force_reroll:
+                    seed = (seed + reroll_salt) % (2 ** 48)
                 last = j == len(shots)
                 progress = last or j % preview_every == 0
                 guide_audio = slice_audio(song, at - ctx, length) if song else None
@@ -1417,25 +1846,35 @@ class Infinity:
                 seg_stacks = seg_stacks_map[i]
                 seg_custom_lora = bool(isinstance(seg, dict) and seg.get("recipe"))
 
+                is_pack_seg = isinstance(seg, dict) and ("pictures" in seg or "audios" in seg)
                 seg_pics = (seg.get("pictures") or []) if seg else []
                 seg_auds = (seg.get("audios") or []) if seg else []
-                if seg_pics or seg_auds:
-                    # Fast file-stat fingerprint for segment-specific assets (no eager Tensor decode if cache hits!)
-                    pic_ids = sorted({int(k) for k in re.findall(r"<Picture\s+(\d+)>", body, re.I)}) or list(range(1, len(seg_pics) + 1))
-                    aud_ids = sorted({int(k) for k in re.findall(r"<Audio\s+(\d+)>", body, re.I)}) or list(range(1, len(seg_auds) + 1))
-                    pic_sig = [version(_resolve_input_asset_path(seg_pics[k - 1])[0]) for k in pic_ids] if seg_pics else None
-                    aud_sig = [version(_resolve_input_asset_path(seg_auds[k - 1])[0]) for k in aud_ids] if seg_auds else None
+                if is_pack_seg or seg_pics or seg_auds:
+                    has_pic_tag = bool(re.search(r"<Picture\s+\d+>", body, re.I))
+                    has_aud_tag = bool(re.search(r"<Audio\s+\d+>", body, re.I))
+                    # Validate <Picture N>/<Audio N> bounds first via bind_refs before indexing seg_pics/seg_auds!
                     probe_refs = dict(
-                        ref_images={f"ref_image_{idx}": True for idx in range(len(seg_pics))} if seg_pics else global_refs["ref_images"],
-                        ref_audios={f"ref_audio_{idx}": True for idx in range(len(seg_auds))} if seg_auds else global_refs["ref_audios"],
+                        ref_images={f"ref_image_{idx}": True for idx in range(len(seg_pics))} if seg_pics else (global_refs["ref_images"] if has_pic_tag else {}),
+                        ref_audios={f"ref_audio_{idx}": True for idx in range(len(seg_auds))} if seg_auds else (global_refs["ref_audios"] if has_aud_tag else {}),
                         ref_videos=global_refs["ref_videos"],
                         ref_video_audios=global_refs["ref_video_audios"],
                     )
                     _, u_tmp = bind_refs(body, probe_refs)
+                    pic_ids = _select_pack_seg_slot_ids(body, seg_pics, "Picture")
+                    aud_ids = _select_pack_seg_slot_ids(body, seg_auds, "Audio")
+                    pic_sig = (
+                        [
+                            (("__PREV_TAIL__", chain) if _is_tail_placeholder(seg_pics[k - 1]) else version(_resolve_input_asset_path(seg_pics[k - 1])[0]))
+                            for k in pic_ids
+                        ]
+                        if (seg_pics and pic_ids)
+                        else None
+                    )
+                    aud_sig = [version(_resolve_input_asset_path(seg_auds[k - 1])[0]) for k in aud_ids] if (seg_auds and aud_ids) else None
                     fallback_parts = {}
-                    if not seg_pics:
+                    if not seg_pics and has_pic_tag and u_tmp.get("ref_images"):
                         fallback_parts["img"] = u_tmp["ref_images"]
-                    if not seg_auds:
+                    if not seg_auds and has_aud_tag and u_tmp.get("ref_audios"):
                         fallback_parts["aud"] = u_tmp["ref_audios"]
                     ref_digest = digest([pic_sig, aud_sig, fallback_parts])
                 else:
@@ -1447,8 +1886,10 @@ class Infinity:
 
                 key = digest([common, i, body, at, n, ctx, length, seed, ref_digest, seg_stacks, guide_audio, chain if ctx else "cut"])
                 index = cache / (key + ".json")
-                hit = reuse(index, parent, i, n) if reuse_shots else None
-                mode = "切镜" if not ctx else "AV latent" if "video" in state else "母带锁拍" if song else "原帧"
+                hit = reuse(index, parent, i, n) if reuse_shots and not force_reroll else None
+                if force_reroll:
+                    logging.info("[BUNNY 重抽] 第 %d 段使用新种子 %d，跳过旧缓存", i, seed)
+                mode = "切镜" if not ctx else "AV latent" if (isinstance(state, dict) and "video" in state) else "母带锁拍" if song else "原帧"
                 info = dict(
                     shot=i,
                     position=j,
@@ -1471,6 +1912,7 @@ class Infinity:
                 total += n
                 if hit:
                     files, state = hit
+                    prev_tail_frame = None
                     for src in files:
                         link_file(src, root / src.name)
                     with (root / "track.pcm").open("ab") as outpcm, (root / files[1].name).open("rb") as srcpcm:
@@ -1491,23 +1933,32 @@ class Infinity:
                         if "video" in state:
                             carry = dict(**state, n=ctx)
                         else:
-                            guide = state["frames"].float()
+                            guide = state["frames"][-ctx:].float()
                             if not song:
                                 guide_audio = dict(waveform=state["wave"], sample_rate=int(state["rate"].item()))
                     # On-demand load only the assets needed by THIS segment, then free immediately after render!
+                    has_pic_tag = bool(re.search(r"<Picture\s+\d+>", body, re.I))
+                    has_aud_tag = bool(re.search(r"<Audio\s+\d+>", body, re.I))
                     active_refs = dict(
-                        ref_images=global_refs["ref_images"],
-                        ref_audios=global_refs["ref_audios"],
+                        ref_images=(global_refs["ref_images"] if (not is_pack_seg or has_pic_tag) else {}),
+                        ref_audios=(global_refs["ref_audios"] if (not is_pack_seg or has_aud_tag) else {}),
                         ref_videos=global_refs["ref_videos"],
                         ref_video_audios=global_refs["ref_video_audios"],
                     )
                     if seg_pics:
-                        pic_ids = sorted({int(k) for k in re.findall(r"<Picture\s+(\d+)>", body, re.I)}) or list(range(1, len(seg_pics) + 1))
-                        active_refs["ref_images"] = {f"ref_image_{k - 1}": _load_seg_image(seg_pics[k - 1]) for k in pic_ids}
+                        pic_ids = _select_pack_seg_slot_ids(body, seg_pics, "Picture")
+                        active_refs["ref_images"] = {
+                            f"ref_image_{k - 1}": (
+                                _extract_prev_tail_image(prev_tail_frame, state, parent, root, i - 1, w, h, i, history_root)
+                                if _is_tail_placeholder(seg_pics[k - 1])
+                                else _load_seg_image(seg_pics[k - 1])
+                            )
+                            for k in pic_ids
+                        }
                     if seg_auds:
-                        aud_ids = sorted({int(k) for k in re.findall(r"<Audio\s+(\d+)>", body, re.I)}) or list(range(1, len(seg_auds) + 1))
+                        aud_ids = _select_pack_seg_slot_ids(body, seg_auds, "Audio")
                         active_refs["ref_audios"] = {f"ref_audio_{k - 1}": _load_seg_audio(seg_auds[k - 1]) for k in aud_ids}
-                    frames, latent = render(*models, clip, video_vae, audio_vae, active_refs, body, w, h, length, guide, guide_audio, seed, sg, methods, tile, overlap, carry)
+                    frames, latent = render(*models, clip, video_vae, audio_vae, active_refs, body, w, h, length, guide, guide_audio, seed, sg, methods, tile, overlap, carry, shot_no=i, low_vram=low)
                     del active_refs
                     if sol and before:
                         after = stats_sol()
@@ -1516,16 +1967,19 @@ class Infinity:
                     del carry, guide, state
                     if len(frames) < ctx + n or frames.shape[1:3] != (h, w):
                         raise ValueError(f"H3 解码帧数或尺寸不符 {frames.shape}")
+                    prev_tail_frame = _cpu_owned_tensor(frames[ctx + n - 1:ctx + n], torch.float32)
+                    # Step 4 done -> Unload VideoVAE before AudioVAE decode!
+                    purge_vram_and_ram(f"段{i}·步4视频解码完成->卸VideoVAE进音频解码", unload_models=True, trim_ram=False)
                     audio = slice_audio(song, at, n) if song else slice_audio(nodes_audio.vae_decode_audio(audio_vae, latent), ctx, n)
                     if grid and length == ctx + n:
                         v, z = latent["samples"].unbind()
-                        state = dict(video=v.cpu().contiguous(), audio=z.cpu().contiguous())
+                        state = dict(video=_cpu_owned_tensor(v), audio=_cpu_owned_tensor(z))
                         del v, z
                     else:
-                        state = dict(frames=frames[ctx + n - keep:ctx + n].half().contiguous())
+                        state = dict(frames=_cpu_owned_tensor(frames[ctx + n - keep:ctx + n], torch.float16))
                         if not song:
-                            voice = slice_audio(audio, n - keep, keep - 2)
-                            state.update(wave=voice["waveform"].clone().contiguous(), rate=torch.tensor(voice["sample_rate"]))
+                            voice = slice_audio(audio, n - keep, max(1, keep - 2))
+                            state.update(wave=_cpu_owned_tensor(voice["waveform"]), rate=torch.tensor(voice["sample_rate"], device="cpu"))
                             del voice
                     del latent
                     part, acc = mux(root, i, frames[ctx:ctx + n], pcm(audio, n), total, progress, crf)
@@ -1534,9 +1988,10 @@ class Infinity:
                     save_file(state, str(check))
                     files = [part, part.with_suffix(".pcm"), check]
                     atomic(index, dict(run=root.name, stats=[[p.stat().st_size, p.stat().st_mtime_ns] for p in files]))
-                    release_memory(aggressive=low)
-                chain = digest([key, files[2].stat().st_size, files[2].stat().st_mtime_ns])
-                del guide_audio
+                chain = _file_sha256(files[2])
+                guide_audio = None
+                # Every segment (including a cache hit) reaches the same release boundary.
+                info["cleanup"] = purge_vram_and_ram(f"段{i}·步5本段完成->全清显存与内存准备下一段", unload_models=True, trim_ram=True)
                 info.update(stat(), elapsed=round(time.monotonic() - begin, 2), total=total, hits=hits)
                 logging.info("BUNNY 完成 %s", info)
                 with (root / "run.jsonl").open("a", encoding="utf8") as f:
@@ -1546,8 +2001,21 @@ class Infinity:
                     event["cumulative"] = metadata(acc)
                 if last:
                     final = root / "BUNNY_FULL.mp4"
-                    link_file(acc, final)
+                    reassembled = bool(is_partial_range and _try_reassemble_full_film(parent, root, total_seg_count, w, h, final, history_root))
+                    if not reassembled:
+                        if is_partial_range:
+                            final = root / f"BUNNY_RANGE_{start:04d}-{end:04d}.mp4"
+                        link_file(acc, final)
+                    event["range_only"] = bool(is_partial_range and not reassembled)
                     event["final"] = metadata(final)
+                    all_mp4s = sorted(root.glob("shot_*.mp4"))
+                    event["all_shots"] = [
+                        dict(shot=int(re.search(r"(\d+)", sp.stem).group(1)), file=metadata(sp))
+                        for sp in all_mp4s
+                        if re.search(r"(\d+)", sp.stem)
+                    ]
+                    if force_reroll:
+                        event["rerolled_shot"] = i
                     for item in ("track.pcm", "list.ffconcat"):
                         try:
                             (root / item).unlink(missing_ok=True)
@@ -1559,12 +2027,15 @@ class Infinity:
             base_engine = None
             active_stacks = None
             state = None
-            if low:
-                release_memory(aggressive=True)
-                schedule_post_run_free()
-            else:
-                gc.collect()
-        return dict(ui=dict(bunny=[event], gifs=[dict(metadata(final), format="video/mp4", frame_rate=FPS)]), result=(str(final),))
+            prev_tail_frame = None
+            global_refs = None
+            # On sampler/decode error, locals survive into finally. Drop them before clearing.
+            frames = latent = audio = guide_audio = active_refs = carry = guide = voice = None
+            kw.clear()
+            song = None
+            purge_vram_and_ram("全片运行结束->最终显存与内存全清", unload_models=True, trim_ram=True)
+            schedule_post_run_free()
+        return dict(ui=dict(bunny=[event]), result=(str(final),))
 
 
 class PackDeck:
@@ -1689,23 +2160,62 @@ class PlayerDeck:
         if not p.is_file() or out_root not in p.parents:
             return dict(ui=dict(bunny=[]), result=(raw,))
         run_dir = p.parent
-        event = dict(final=metadata(p))
+        event = dict(final=metadata(p), range_only=p.name.startswith("BUNNY_RANGE_"))
         shots = sorted(run_dir.glob("shot_*.mp4"))
-        if shots:
-            event["current"] = metadata(shots[-1])
-        acc = sorted(run_dir.glob("through_*.mp4"))
-        if acc:
-            event["cumulative"] = metadata(acc[-1])
+        last_status = None
         log_file = run_dir / "run.jsonl"
         if log_file.is_file():
             lines = [ln.strip() for ln in log_file.read_text("utf-8", "replace").splitlines() if ln.strip()]
             if lines:
                 try:
-                    event["status"] = json.loads(lines[-1])
+                    last_status = json.loads(lines[-1])
+                    event["status"] = last_status
                 except Exception:
-                    pass
+                    last_status = None
+        if shots:
+            event["all_shots"] = [
+                dict(shot=int(re.search(r"(\d+)", sp.stem).group(1)), file=metadata(sp))
+                for sp in shots
+                if re.search(r"(\d+)", sp.stem)
+            ]
+            target_shot = last_status.get("shot") if isinstance(last_status, dict) else None
+            target_mp4 = (run_dir / f"shot_{int(target_shot):04d}.mp4") if target_shot is not None else None
+            event["current"] = metadata(target_mp4 if (target_mp4 and target_mp4.is_file()) else shots[-1])
+            if isinstance(last_status, dict) and int(last_status.get("count") or 0) < len(shots) and target_shot is not None:
+                event["rerolled_shot"] = int(target_shot)
+        acc = sorted(run_dir.glob("through_*.mp4"))
+        if acc:
+            event["cumulative"] = metadata(acc[-1])
         notify(unique_id, event)
         return dict(ui=dict(bunny=[event]), result=(str(p),))
+
+
+class MemoryCleanDeck:
+    CATEGORY = "BUNNY / Combat"
+    FUNCTION = "clean"
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("成片路径",)
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("nan")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return dict(
+            required=dict(
+                video_path=("STRING", dict(forceInput=True)),
+            ),
+            optional=dict(
+                unload_models=("BOOLEAN", dict(default=True, label_on="卸载驻留模型 ON", label_off="仅清缓存 OFF")),
+                trim_ram=("BOOLEAN", dict(default=True, label_on="回收系统内存 ON", label_off="跳过 OFF")),
+            ),
+        )
+
+    def clean(self, video_path, unload_models=True, trim_ram=True):
+        purge_vram_and_ram("画布清理节点->成片交接全清", unload_models=bool(unload_models), trim_ram=bool(trim_ram))
+        schedule_post_run_free()
+        return (str(video_path or ""),)
 
 
 NODE_CLASS_MAPPINGS = {
@@ -1715,6 +2225,7 @@ NODE_CLASS_MAPPINGS = {
     "BunnyCombatScript": ScriptDeck,
     "BunnyCombatLoRA": LoraDeck,
     "BunnyCombatPlayer": PlayerDeck,
+    "BunnyCombatMemoryClean": MemoryCleanDeck,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "BunnyCombatH3": "BUNNY · H3 渲染核心",
@@ -1723,4 +2234,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "BunnyCombatScript": "BUNNY · 素材与脚本",
     "BunnyCombatLoRA": "BUNNY · LORA配方台",
     "BunnyCombatPlayer": "BUNNY · 最终成片",
+    "BunnyCombatMemoryClean": "BUNNY · 显存与内存清理",
 }

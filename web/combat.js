@@ -170,19 +170,30 @@ function computeResolution(aspect, mp) {
 const PACK_FORMAT = "BUNNY.Pack/1";
 const PACK_ACCEPT = ".zip,.json,.bunnypack";
 
-function parsePackObject(raw) {
+let _packCacheRaw = "";
+let _packCacheObj = null;
+
+function parsePackObject(raw, readonly = false) {
     if (!raw) return null;
-    const s = typeof raw === "string" ? raw.trim() : "";
     if (typeof raw === "object" && raw?.format === PACK_FORMAT && Array.isArray(raw.segments) && raw.segments.length) return raw;
+    if (typeof raw !== "string") return null;
+    const s = raw.trim();
     if (!s.startsWith("{")) return null;
+    if (s === _packCacheRaw) {
+        return _packCacheObj ? (readonly ? _packCacheObj : structuredClone(_packCacheObj)) : null;
+    }
     try {
         const obj = JSON.parse(s);
         if (obj?.format === PACK_FORMAT && Array.isArray(obj.segments) && obj.segments.length) {
             const idx = Math.max(0, Math.min(obj.segments.length - 1, Number(obj.active_index) || 0));
             obj.active_index = idx;
-            return obj;
+            _packCacheRaw = s;
+            _packCacheObj = obj;
+            return readonly ? obj : structuredClone(obj);
         }
     } catch {}
+    _packCacheRaw = s;
+    _packCacheObj = null;
     return null;
 }
 
@@ -405,7 +416,7 @@ function parseFullScriptToPack(rawText, fallbackSec = 5.0, firstPics = [], title
             duration: cleanSec,
             mode: idx === 0 ? "cut" : (mode || "continue"),
             prompt: body,
-            pictures: idx === 0 && Array.isArray(firstPics) ? [...firstPics] : [],
+            pictures: Array.isArray(firstPics) ? [...firstPics] : [],
             audios: []
         };
         if (loraTag) segObj.lora_hint = loraTag;
@@ -414,17 +425,30 @@ function parseFullScriptToPack(rawText, fallbackSec = 5.0, firstPics = [], title
     return {format: PACK_FORMAT, title, active_index: 0, segments};
 }
 
+let _sumCacheScript = null;
+let _sumCacheSec = null;
+let _sumCacheVal = null;
+
 function parseScriptSummary(script, defaultSec = 5.0) {
-    const pack = parsePackObject(script);
+    const rawStr = typeof script === "string" ? script : "";
+    const secKey = Number(defaultSec) || 5.0;
+    if (typeof script === "string" && rawStr === _sumCacheScript && secKey === _sumCacheSec && _sumCacheVal) {
+        return _sumCacheVal;
+    }
+    const pack = parsePackObject(script, true);
     if (pack) {
         let total = 0, empty = 0, pics = 0, customLoras = 0;
         for (const seg of pack.segments) {
-            total += Number(seg.duration) || Number(defaultSec) || 5.0;
+            total += Number(seg.duration) || secKey;
             if (!String(seg.prompt || "").trim()) empty++;
             pics += Array.isArray(seg.pictures) ? seg.pictures.length : 0;
             if (seg?.recipe && typeof seg.recipe === "object") customLoras++;
         }
-        return {count: pack.segments.length, seconds: Math.round(total * 24) / 24, isPack: true, empty, pics, customLoras, title: pack.title};
+        const res = {count: pack.segments.length, seconds: Math.round(total * 24) / 24, isPack: true, empty, pics, customLoras, title: pack.title};
+        if (typeof script === "string") {
+            _sumCacheScript = rawStr; _sumCacheSec = secKey; _sumCacheVal = res;
+        }
+        return res;
     }
     const text = String(script || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
     if (!text.trim()) return {count: 0, seconds: 0};
@@ -472,11 +496,36 @@ function parseScriptSummary(script, defaultSec = 5.0) {
         }
         totalSec += sec != null ? sec : (Number(defaultSec) || 5.0);
     }
-    return {count: blocks.length, seconds: Math.round(totalSec * 24) / 24};
+        const res = {count: blocks.length, seconds: Math.round(totalSec * 24) / 24};
+        if (typeof script === "string") {
+            _sumCacheScript = rawStr; _sumCacheSec = secKey; _sumCacheVal = res;
+        }
+        return res;
+}
+
+const TAIL_PLACEHOLDER_SET = new Set(["@prev_tail", "@tail", "<prev_tail>", "prev_tail"]);
+const TAIL_PLACEHOLDER_SVG = "data:image/svg+xml;utf8," + encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240">
+      <defs>
+        <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#17382B"/>
+          <stop offset="100%" stop-color="#0E1512"/>
+        </linearGradient>
+      </defs>
+      <rect width="240" height="240" rx="22" fill="url(#g)"/>
+      <rect x="14" y="14" width="212" height="212" rx="16" fill="none" stroke="#3FA47D" stroke-width="3" stroke-dasharray="10 8" opacity="0.75"/>
+      <text x="120" y="104" text-anchor="middle" fill="#8CE8C5" font-family="monospace" font-size="22" font-weight="700">@prev_tail</text>
+      <text x="120" y="142" text-anchor="middle" fill="#EFECE4" font-family="sans-serif" font-size="20" font-weight="600">自动取上段尾帧</text>
+    </svg>`
+);
+
+function isTailPlaceholder(val) {
+    return typeof val === "string" && TAIL_PLACEHOLDER_SET.has(val.trim().toLowerCase());
 }
 
 function inputPreviewUrl(val) {
     if (!val) return "";
+    if (isTailPlaceholder(val)) return TAIL_PLACEHOLDER_SVG;
     const normalized = String(val).replace(/\\/g, "/");
     const idx = normalized.lastIndexOf("/");
     const params = new URLSearchParams({type: "input"});
@@ -1325,7 +1374,8 @@ appleCSS.textContent = `
     align-items: center;
     justify-content: center;
 }
-.ap-cinema-stage video { display: block; width: 100%; height: 100%; max-height: 550px; background: var(--ap-stage); object-fit: contain; }
+.ap-cinema-stage video { display: block; flex: 1 1 100%; width: 100% !important; min-width: 100%; max-width: 100% !important; height: 100% !important; max-height: 550px; background: var(--ap-stage); object-fit: contain; }
+.ap-cinema-stage:not(.has-src) video { display: none !important; }
 .ap-cinema-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: rgba(244, 242, 236, 0.52); pointer-events: none; }
 .ap-cinema-empty .ap-note { color: rgba(244, 242, 236, 0.58); }
 .ap-cinema-stage.has-src .ap-cinema-empty { display: none; }
@@ -1743,6 +1793,150 @@ appleCSS.textContent = `
 }
 .ap-seg-mode.cont { background: rgba(244, 242, 236, 0.11) !important; color: var(--ap-text) !important; border-color: rgba(244, 242, 236, 0.24) !important; }
 .ap-seg-mode.cut { background: var(--ap-accent-grad) !important; color: var(--ap-on-accent) !important; border-color: rgba(244, 242, 236, 0.18) !important; }
+.ap-seg-item.dimmed { opacity: 0.42; }
+.ap-seg-skip-tag {
+    display: inline-block;
+    margin-left: 7px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--ap-muted);
+    background: var(--ap-well);
+    border: 1px solid var(--ap-stroke);
+    vertical-align: middle;
+}
+
+/* 00 Node Plan-B Compact Range Strip & Single-Row Engine Dock */
+.ap-pack-dock {
+    margin-top: auto;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    padding: 9px 13px;
+    border-radius: 14px;
+    background: var(--ap-card);
+    border: 1px solid var(--ap-stroke);
+}
+.ap-dock-group {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 7px;
+}
+.ap-dock-lbl {
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--ap-sub);
+    white-space: nowrap;
+}
+.ap-shell .ap-mini-seg {
+    display: inline-flex;
+    align-items: center;
+    background: var(--ap-well);
+    border: 1px solid var(--ap-stroke);
+    border-radius: 10px;
+    padding: 2.5px;
+    gap: 2px;
+}
+.ap-shell .ap-mini-seg button {
+    height: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 7.5px;
+    background: transparent;
+    color: var(--ap-sub);
+    font-size: 12.5px;
+    font-weight: 650;
+}
+.ap-shell .ap-mini-seg button:hover:not(:disabled) {
+    color: var(--ap-text);
+    background: var(--ap-hover);
+}
+.ap-shell .ap-mini-seg button.active {
+    background: var(--ap-accent-grad);
+    color: var(--ap-on-accent);
+    font-weight: 750;
+    box-shadow: 0 1px 5px rgba(0, 0, 0, 0.28);
+}
+.ap-shell .ap-mini-range {
+    height: 30px;
+    width: 76px;
+    padding: 0 8px;
+    border-radius: 9px;
+    background: var(--ap-well);
+    border: 1px solid var(--ap-stroke);
+    color: var(--ap-text);
+    font: 700 12.5px var(--ap-mono);
+    text-align: center;
+}
+.ap-shell .ap-mini-range::placeholder {
+    color: var(--ap-muted);
+    font-family: var(--ap-font);
+    font-weight: 500;
+    font-size: 12px;
+}
+.ap-shell .ap-mini-range.has-val {
+    border-color: var(--ap-accent);
+    background: var(--ap-accent-soft);
+}
+.ap-shell .ap-mini-range.invalid {
+    border-color: var(--ap-red);
+    background: var(--ap-red-soft);
+    color: var(--ap-red-text);
+}
+.ap-shell .ap-chip-sw {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background: var(--ap-well);
+    border: 1px solid var(--ap-stroke);
+    color: var(--ap-sub);
+    font-size: 12.5px;
+    font-weight: 650;
+}
+.ap-shell .ap-chip-sw:hover:not(:disabled) {
+    border-color: var(--ap-stroke-hi);
+    color: var(--ap-text);
+    background: var(--ap-hover);
+}
+.ap-shell .ap-chip-sw .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ap-muted);
+    transition: background .14s ease, box-shadow .14s ease;
+    flex: none;
+}
+.ap-shell .ap-chip-sw.on {
+    background: var(--ap-accent-soft);
+    border-color: var(--ap-accent);
+    color: var(--ap-accent-text);
+}
+.ap-shell .ap-chip-sw.on .dot {
+    background: var(--ap-green);
+    box-shadow: 0 0 6px var(--ap-green);
+}
+.ap-shell .ap-chip-sw.warn {
+    border-color: var(--ap-amber);
+    color: var(--ap-amber-text);
+}
+.ap-shell .ap-dock-act {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background: var(--ap-well);
+    border: 1px solid var(--ap-stroke);
+    color: var(--ap-text);
+    font-size: 12.5px;
+    font-weight: 700;
+}
 
 /* Fullscreen Image Lightbox */
 dialog.ap-lightbox { margin: auto; padding: 0; border: 1px solid var(--ap-stroke-hi); border-radius: 18px; background: var(--ap-card-solid); box-shadow: 0 32px 90px rgba(0,0,0,0.68); max-width: 92vw; max-height: 92dvh; overflow: hidden; color: var(--ap-text); font-family: var(--ap-font); }
@@ -2273,17 +2467,69 @@ function findMonitorNode(fromNode) {
     return findNodeByType(g, "BunnyCombatH3");
 }
 
-function findDeckNode(fromNode) {
+function findDeckNode(fromNode, seen = new Set()) {
     const g = fromNode?.graph;
-    if (!g) return null;
+    if (!g || !fromNode || seen.has(fromNode.id)) return null;
+    seen.add(fromNode.id);
+    if (fromNode.type === "BunnyCombatDeck") return fromNode;
     const outLinks = fromNode.outputs?.[0]?.links;
     if (Array.isArray(outLinks)) {
         for (const lid of outLinks) {
             const target = g.getNodeById?.(g.links?.[lid]?.target_id);
             if (target?.type === "BunnyCombatDeck") return target;
+            if (target?.type === "BunnyCombatScript") {
+                const deeper = findDeckNode(target, seen);
+                if (deeper) return deeper;
+            }
         }
     }
     return findNodeByType(g, "BunnyCombatDeck");
+}
+
+let _sharedEngineCaps = null;
+let _sharedEngineCapsReq = null;
+function fetchSharedEngineCaps() {
+    if (_sharedEngineCaps) return Promise.resolve(_sharedEngineCaps);
+    if (!_sharedEngineCapsReq) {
+        _sharedEngineCapsReq = endpoint("engine").then(d => {
+            _sharedEngineCaps = d;
+            return d;
+        }).catch(err => {
+            _sharedEngineCapsReq = null;
+            throw err;
+        });
+    }
+    return _sharedEngineCapsReq;
+}
+
+function parseShotRangePreview(spec, total) {
+    const text = String(spec ?? "").trim();
+    const safeTotal = Math.max(1, Number(total) || 1);
+    if (!text) return {valid: true, isAll: true, start: 1, end: safeTotal};
+    const m = text.match(/^(\d+)\s*(?:([-~到至])\s*(\d*))?$/);
+    if (!m) return {valid: false, isAll: false, start: 1, end: safeTotal};
+    const start = Number(m[1]);
+    let end = m[3] ? Number(m[3]) : (m[2] ? safeTotal : start);
+    if (end === 0) end = safeTotal;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end > safeTotal) {
+        return {valid: false, isAll: false, start, end};
+    }
+    return {valid: true, isAll: start === 1 && end === safeTotal, start, end};
+}
+
+async function exportWorkflowShareArchive(fromNode) {
+    const deckNode = fromNode?.type === "BunnyCombatDeck" ? fromNode : findDeckNode(fromNode);
+    if (!deckNode) throw new Error("未找到 02 · 画面规格节点");
+    const linkedLora = getLinkedInputNode(deckNode, "recipe_in") || getLinkedInputNode(deckNode, "recipe");
+    const loraNode = (linkedLora?.type === "BunnyCombatLoRA" ? linkedLora : null) || findNodeByType(deckNode.graph, "BunnyCombatLoRA");
+    const rawRecipe = loraNode?.widgets?.find(w => w.name === "recipe")?.value ?? deckNode.widgets?.find(w => w.name === "recipe")?.value ?? "";
+    const recipe = cleanRecipe(JSON.parse(String(rawRecipe).replace(/^\uFEFF/, "")));
+    const data = await app.graphToPrompt();
+    const workflow = JSON.parse(JSON.stringify(data.workflow));
+    const archive = await endpoint("share", {workflow, recipe});
+    const zipName = "BUNNY_" + filename(recipe.name) + ".zip";
+    download(archive, zipName);
+    return zipName;
 }
 
 function getLinkedInputNode(node, inputName) {
@@ -2295,7 +2541,255 @@ function getLinkedInputNode(node, inputName) {
 }
 
 function getRefSourceNode(monitorNode, slotKey) {
-    return getLinkedInputNode(monitorNode, slotKey);
+    let cur = getLinkedInputNode(monitorNode, slotKey);
+    const seen = new Set();
+    while (cur && (cur.type === "Reroute" || cur.type === "Reroute (rgthree)") && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        const inName = cur.inputs?.[0]?.name;
+        cur = inName ? getLinkedInputNode(cur, inName) : (cur.getInputNode?.(0) || null);
+    }
+    return cur;
+}
+
+// ============================================================================
+// Smart Reference Node Auto-Switch (Default Closed, Auto-Open on Import, Zero-Bug Guards)
+// ============================================================================
+let _bunnyConfiguringDepth = 0;
+let _bunnyConfigSafetyTimer = null;
+let _bunnyInternalRefWrite = false;
+let _preQueueGuardInstalled = false;
+const _savedRefNodeSnap = new Map();
+const _hookedRefWidgets = new WeakSet();
+const _hookedRefNodes = new WeakSet();
+
+const MANAGED_REF_SLOTS = [
+    ...Array.from({length: 9}, (_, i) => ({key: `picture_${i + 1}`, nodeType: "LoadImage", field: "image"})),
+    ...Array.from({length: 3}, (_, i) => ({key: `voice_${i + 1}`, nodeType: "LoadAudio", field: "audio"})),
+];
+
+function isValidRefAssetValue(val) {
+    const s = String(val ?? "").trim();
+    return s !== "" && s !== "null" && s !== "undefined";
+}
+
+function iterManagedRefSlots(graph) {
+    const out = [];
+    if (!Array.isArray(graph?._nodes)) return out;
+    const monitors = graph._nodes.filter(n => n?.type === "BunnyCombatH3");
+    for (const monitor of monitors) {
+        for (const spec of MANAGED_REF_SLOTS) {
+            const src = getRefSourceNode(monitor, spec.key);
+            if (!src || src.type !== spec.nodeType) continue;
+            const widget = src.widgets?.find(w => w.name === spec.field) || null;
+            out.push({monitor, ...spec, src, widget});
+        }
+    }
+    return out;
+}
+
+function notifyAllScriptPanels(graph) {
+    const g = graph || app?.graph;
+    if (!Array.isArray(g?._nodes)) return;
+    for (const n of g._nodes) {
+        if (n?.type === "BunnyCombatScript") n.bcSyncUI?.();
+    }
+    g.setDirtyCanvas?.(true, true);
+}
+
+function applySmartRefMode(src, hasAsset, graph) {
+    const targetMode = hasAsset ? 0 : 4;
+    if (!hasAsset && src.imgs) src.imgs = null;
+    if (src.mode === targetMode) return false;
+    const g = graph || src.graph || app?.graph;
+    g?.beforeChange?.();
+    src.mode = targetMode;
+    g?.afterChange?.();
+    redraw(src);
+    notifyAllScriptPanels(g);
+    return true;
+}
+
+function ensureSmartRefSlotHook(src, fieldName) {
+    if (!src || (src.type !== "LoadImage" && src.type !== "LoadAudio")) return;
+    const w = src.widgets?.find(x => x.name === fieldName);
+    if (!w) return;
+
+    if (!_hookedRefNodes.has(src)) {
+        _hookedRefNodes.add(src);
+        for (const fnName of ["onDragDrop", "onDropFile"]) {
+            const origDrop = src[fnName];
+            if (typeof origDrop === "function") {
+                src[fnName] = function(...args) {
+                    this._bunnyUserImporting = true;
+                    const finish = () => {
+                        setTimeout(() => { this._bunnyUserImporting = false; }, 1600);
+                        const curW = this.widgets?.find(x => x.name === fieldName);
+                        if (curW && isValidRefAssetValue(curW.value)) {
+                            curW._bunnyLastSeenVal = String(curW.value).trim();
+                            applySmartRefMode(this, true, this.graph);
+                        }
+                    };
+                    try {
+                        const res = origDrop.apply(this, args);
+                        if (res && typeof res.then === "function") {
+                            return res.finally(finish);
+                        }
+                        finish();
+                        return res;
+                    } catch (err) {
+                        this._bunnyUserImporting = false;
+                        throw err;
+                    }
+                };
+            }
+        }
+    }
+
+    if (!_hookedRefWidgets.has(w)) {
+        _hookedRefWidgets.add(w);
+        w._bunnyLastSeenVal = String(w.value ?? "").trim();
+
+        const origCb = w.callback;
+        w.callback = function(val, ...rest) {
+            const ret = origCb?.call(this, val, ...rest);
+            if (_bunnyInternalRefWrite) return ret;
+            if (_bunnyConfiguringDepth > 0 && !src._bunnyUserImporting) return ret;
+            const liveVal = w.value !== undefined ? w.value : val;
+            const valid = isValidRefAssetValue(liveVal);
+            w._bunnyLastSeenVal = valid ? String(liveVal).trim() : "";
+            applySmartRefMode(src, valid, src.graph);
+            return ret;
+        };
+
+        const ownDesc = Object.getOwnPropertyDescriptor(w, "value");
+        const protoDesc = !ownDesc ? Object.getOwnPropertyDescriptor(Object.getPrototypeOf(w) || {}, "value") : null;
+        const baseDesc = ownDesc || protoDesc;
+        if (!baseDesc || baseDesc.configurable !== false) {
+            let backingVal = w.value;
+            const readRaw = baseDesc?.get ? () => baseDesc.get.call(w) : () => backingVal;
+            const writeRaw = baseDesc?.set ? v => baseDesc.set.call(w, v) : v => { backingVal = v; };
+            try {
+                Object.defineProperty(w, "value", {
+                    configurable: true,
+                    enumerable: baseDesc ? baseDesc.enumerable : true,
+                    get() {
+                        return readRaw();
+                    },
+                    set(nextVal) {
+                        const prevTrim = String(readRaw() ?? "").trim();
+                        if (_bunnyConfiguringDepth > 0 && !_bunnyInternalRefWrite && !src._bunnyUserImporting) {
+                            const snap = _savedRefNodeSnap.get(String(src.id));
+                            // Block ComfyUI startup combo auto-fill (e.g. example.png) on default-closed empty slots!
+                            if (snap && !isValidRefAssetValue(snap.savedVal) && snap.savedMode !== 0) {
+                                writeRaw("");
+                                w._bunnyLastSeenVal = "";
+                                if (src.mode !== 4) src.mode = 4;
+                                if (src.imgs) src.imgs = null;
+                                return;
+                            }
+                        }
+                        writeRaw(nextVal);
+                        if (_bunnyInternalRefWrite) {
+                            w._bunnyLastSeenVal = String(nextVal ?? "").trim();
+                            return;
+                        }
+                        if (_bunnyConfiguringDepth > 0 && !src._bunnyUserImporting) {
+                            w._bunnyLastSeenVal = String(nextVal ?? "").trim();
+                            return;
+                        }
+                        const nextTrim = String(nextVal ?? "").trim();
+                        w._bunnyLastSeenVal = nextTrim;
+                        if (!isValidRefAssetValue(nextVal)) {
+                            applySmartRefMode(src, false, src.graph);
+                        } else if (nextTrim !== prevTrim) {
+                            applySmartRefMode(src, true, src.graph);
+                        }
+                    }
+                });
+            } catch {}
+        }
+    }
+}
+
+function syncAndHookManagedRefSlots(monitorNode) {
+    const g = monitorNode?.graph || app?.graph;
+    if (!g) return;
+    for (const {src, field, widget} of iterManagedRefSlots(g)) {
+        ensureSmartRefSlotHook(src, field);
+        if (!widget || _bunnyConfiguringDepth > 0 || _bunnyInternalRefWrite) continue;
+        const curTrim = String(widget.value ?? "").trim();
+        const valid = isValidRefAssetValue(curTrim);
+        if (!valid) {
+            widget._bunnyLastSeenVal = "";
+            if (src.mode === 0) applySmartRefMode(src, false, g);
+        } else if (widget._bunnyLastSeenVal !== undefined && curTrim !== widget._bunnyLastSeenVal) {
+            widget._bunnyLastSeenVal = curTrim;
+            if (src.mode !== 0) applySmartRefMode(src, true, g);
+        }
+    }
+}
+
+function reconcileConfiguredRefNodes(graph) {
+    const g = graph || app?.graph;
+    if (!g) return;
+    _bunnyInternalRefWrite = true;
+    try {
+        for (const {src, field, widget} of iterManagedRefSlots(g)) {
+            ensureSmartRefSlotHook(src, field);
+            if (!widget) continue;
+            const snap = _savedRefNodeSnap.get(String(src.id));
+            if (snap) {
+                if (!isValidRefAssetValue(snap.savedVal)) {
+                    widget.value = "";
+                    widget._bunnyLastSeenVal = "";
+                    src.mode = 4;
+                    if (src.imgs) src.imgs = null;
+                } else {
+                    widget._bunnyLastSeenVal = String(widget.value ?? "").trim();
+                    if (!isValidRefAssetValue(widget.value)) src.mode = 4;
+                    else src.mode = snap.savedMode;
+                }
+            } else if (!isValidRefAssetValue(widget.value)) {
+                widget.value = "";
+                widget._bunnyLastSeenVal = "";
+                src.mode = 4;
+                if (src.imgs) src.imgs = null;
+            }
+        }
+    } finally {
+        _bunnyInternalRefWrite = false;
+    }
+    notifyAllScriptPanels(g);
+}
+
+function sanitizeManagedRefNodesBeforeQueue(graph) {
+    const g = graph || app?.graph;
+    if (!g) return;
+    let changed = false;
+    for (const {src, field, widget} of iterManagedRefSlots(g)) {
+        ensureSmartRefSlotHook(src, field);
+        if (!isValidRefAssetValue(widget?.value) && src.mode === 0) {
+            src.mode = 4;
+            if (src.imgs) src.imgs = null;
+            redraw(src);
+            changed = true;
+        }
+    }
+    if (changed) notifyAllScriptPanels(g);
+}
+
+function installPreQueueRefGuard() {
+    if (_preQueueGuardInstalled || typeof app?.graphToPrompt !== "function") return;
+    _preQueueGuardInstalled = true;
+    const origGraphToPrompt = app.graphToPrompt;
+    app.graphToPrompt = async function(...args) {
+        try {
+            sanitizeManagedRefNodesBeforeQueue(app.graph);
+        } catch (err) {
+            console.warn("BUNNY pre-queue ref sanitize skipped:", err);
+        }
+        return await origGraphToPrompt.apply(this, args);
+    };
 }
 
 function findPackNode(fromNode) {
@@ -2351,6 +2845,53 @@ function writePackToNode(packNode, packObj, animDir = 0) {
         lr.bcSyncUI?.();
     }
     findDeckNode(sc || packNode)?.bcSyncUI?.();
+}
+
+async function rerollSingleSegment(fromNode, segIdxZeroBased) {
+    const packNode = findPackNode(fromNode);
+    const scNode = findScriptNode(packNode || fromNode);
+    const deckNode = findDeckNode(scNode || packNode || fromNode);
+    if (!deckNode) throw new Error("未找到 02 · 画面规格节点");
+    const segNo = Math.max(1, Number(segIdxZeroBased) + 1);
+    const newSeed = randomSeed48();
+    const pack = packNode ? readPackFromNode(packNode) : null;
+    if (pack && pack.segments[segNo - 1]) {
+        pack.segments[segNo - 1].seed = newSeed;
+        pack.active_index = segNo - 1;
+        writePackToNode(packNode, pack);
+    }
+    const rangeW = deckNode.widgets?.find(w => w.name === "shot_range");
+    let rerollToken = 0;
+    if (rangeW) {
+        if (rangeW._bunnyRerollRestore === undefined) {
+            rangeW._bunnyRerollRestore = String(rangeW.value ?? "").trim();
+        }
+        clearTimeout(rangeW._bunnyRerollTimer);
+        rerollToken = (rangeW._bunnyRerollToken || 0) + 1;
+        rangeW._bunnyRerollToken = rerollToken;
+        setWidgetValue(deckNode, rangeW, String(segNo));
+        deckNode.bcSyncUI?.();
+    }
+    try {
+        if (typeof app?.queuePrompt !== "function") {
+            throw new Error("当前前端不支持自动入队，请点击顶栏运行");
+        }
+        await app.queuePrompt(0, 1);
+    } finally {
+        // Delay 400ms before restoring original shot_range so even rapid consecutive rerolls never leave shot_range stuck
+        if (rangeW) {
+            rangeW._bunnyRerollTimer = setTimeout(() => {
+                if (rangeW._bunnyRerollToken !== rerollToken) return;
+                const restoreVal = rangeW._bunnyRerollRestore ?? "";
+                delete rangeW._bunnyRerollRestore;
+                if (String(rangeW.value ?? "").trim() === String(segNo)) {
+                    setWidgetValue(deckNode, rangeW, restoreVal);
+                    deckNode.bcSyncUI?.();
+                }
+            }, 400);
+        }
+    }
+    return {segNo, newSeed};
 }
 
 function mountStudioDOM(node, name, type, wrap, defaultW, widgetH, minH = 560) {
@@ -2466,6 +3007,29 @@ function setupPackDeck(node) {
     const wrap = el("div", null, "ap-shell");
     const banner = addBlockBanner(wrap, "00", "全片分段与场记包");
 
+    const getDeck = () => findDeckNode(findScriptNode(node) || node);
+    const deckField = (deck, k) => deck?.widgets?.find(w => w.name === k) || null;
+    function setDeckField(k, val) {
+        const deck = getDeck();
+        const w = deckField(deck, k);
+        if (!deck || !w) return false;
+        setWidgetValue(deck, w, val);
+        deck.bcSyncUI?.();
+        syncDockAndRangeUI();
+        return true;
+    }
+    function sanitizeShotRangeForTotal(newTotal) {
+        const deck = getDeck();
+        const rw = deckField(deck, "shot_range");
+        if (!deck || !rw || rw._bunnyRerollRestore !== undefined) return;
+        const cur = String(rw.value ?? "").trim();
+        if (!cur) return;
+        if (newTotal <= 0 || !parseShotRangePreview(cur, newTotal).valid) {
+            setWidgetValue(deck, rw, "");
+            deck.bcSyncUI?.();
+        }
+    }
+
     let pasteOpen = false;
     const pasteToggleBtn = btn(null, "全片粘贴", () => {
         pasteOpen = !pasteOpen;
@@ -2485,6 +3049,16 @@ function setupPackDeck(node) {
             close();
             packInput.click();
         });
+        btn(pop, "❐ 导出工作流分发包", async () => {
+            close();
+            try {
+                flashNote("正在打包工作流与配方…");
+                const zName = await exportWorkflowShareArchive(node);
+                flashNote("✓ 已导出分发包 " + zName);
+            } catch (e) {
+                flashNote("导出失败: " + (e.message || e), true);
+            }
+        });
         if (pack) {
             btn(pop, "✎ 修改场记名称", () => {
                 close();
@@ -2499,6 +3073,7 @@ function setupPackDeck(node) {
                 close();
                 pasteOpen = false;
                 lastPackSig = "";
+                sanitizeShotRangeForTotal(0);
                 writePackToNode(node, null);
                 flashNote("已退回 01 单段手动模式");
             }, "danger");
@@ -2533,14 +3108,207 @@ function setupPackDeck(node) {
     const splitNowBtn = btn(pasteActions, "⚡ 自动识别时长与切镜并拆分为多段", () => runFullScriptSplit(), "ap-big-btn active ap-grow");
     const pickPackBigBtn = btn(pasteActions, "📦 选场记包", () => packInput.click(), "ap-big-btn");
 
+    // Plan B List Header: Summary on Left + Intuitive Run-Range Selector on Right
     const sumBar = el("div", wrap, "ap-row");
-    sumBar.style.padding = "0 4px";
+    sumBar.style.cssText = "padding:0 4px;justify-content:space-between;gap:8px 10px;";
     const sumTxt = el("span", sumBar, "ap-kicker ap-num");
-    sumTxt.style.color = "var(--ap-accent-text)";
-    el("span", sumBar, "ap-grow");
-    el("span", sumBar, "ap-note", "点选任意段 → 右侧 01 配图 · 03 调 LoRA");
+    sumTxt.style.cssText = "color:var(--ap-accent-text);flex:1 1 200px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;";
+
+    const topRangeGroup = el("div", sumBar, "ap-dock-group");
+    el("span", topRangeGroup, "ap-dock-lbl", "本次运行");
+    const topRangeSeg = el("div", topRangeGroup, "ap-mini-seg ap-num");
+    const rngAllBtn = btn(topRangeSeg, "全片", () => {
+        setDeckField("shot_range", "");
+        flashNote("已设为运行全片全部段落");
+    });
+    const rngFromBtn = btn(topRangeSeg, "从 P01 起", () => {
+        const pack = parsePackObject(String(packW?.value ?? ""), true);
+        const total = pack?.segments?.length || 1;
+        const curNo = (pack?.active_index || 0) + 1;
+        const nextSpec = curNo <= 1 ? "" : `${curNo}-${total}`;
+        setDeckField("shot_range", nextSpec);
+        flashNote(nextSpec ? `已设运行范围：第 ${nextSpec} 段（前序段落本次跳过）` : "已设为从首段起运行全片");
+    });
+    const rngOnlyBtn = btn(topRangeSeg, "仅 P01", () => {
+        const pack = parsePackObject(String(packW?.value ?? ""), true);
+        const curNo = (pack?.active_index || 0) + 1;
+        setDeckField("shot_range", String(curNo));
+        flashNote(`已设运行范围：仅运行第 ${String(curNo).padStart(2, "0")} 段`);
+    });
+    const topRangeInput = el("input", topRangeGroup, "ap-mini-range ap-num");
+    topRangeInput.type = "text";
+    topRangeInput.placeholder = "或填 2-3";
+    topRangeInput.title = "支持手输单段如 2，或区间如 2-3，留空跑全片";
+    const onRangeInputEdit = srcEl => {
+        setDeckField("shot_range", srcEl.value.trim());
+    };
+    topRangeInput.oninput = () => onRangeInputEdit(topRangeInput);
+    topRangeInput.onchange = () => onRangeInputEdit(topRangeInput);
 
     const segList = el("div", wrap, "ap-seg-list");
+
+    // Plan B Always-Visible Single-Row Slim Engine Dock (Migrated from 02 Advanced Drawer)
+    const dockBar = el("div", wrap, "ap-pack-dock ap-num");
+    const dockLeft = el("div", dockBar, "ap-dock-group");
+    el("span", dockLeft, "ap-dock-lbl", "续接");
+    const dockCtxSeg = el("div", dockLeft, "ap-mini-seg");
+    const dockCtxBtns = {};
+    for (const c of CONTEXT_OPTIONS) {
+        dockCtxBtns[c] = btn(dockCtxSeg, c === "5" ? "5帧" : c, () => {
+            setDeckField("context_frames", c);
+        });
+        dockCtxBtns[c].title = `多段无缝续接重叠帧数：${c} 帧`;
+    }
+
+    const dockSolBtn = btn(dockLeft, "", () => {
+        const deck = getDeck();
+        const w = deckField(deck, "sol");
+        if (w) setDeckField("sol", !w.value);
+    }, "ap-chip-sw");
+    el("span", dockSolBtn, "dot");
+    const dockSolTxt = el("span", dockSolBtn, "", "SOL 加速");
+
+    const dockLowBtn = btn(dockLeft, "", () => {
+        const deck = getDeck();
+        const w = deckField(deck, "low_vram");
+        if (w) setDeckField("low_vram", !w.value);
+    }, "ap-chip-sw");
+    dockLowBtn.title = "注意力分头低显存模式（24G 卡默认已自动防爆，极限分辨率或小显存可开启）";
+    el("span", dockLowBtn, "dot");
+    el("span", dockLowBtn, "", "低显存");
+
+    const dockLockBtn = btn(dockLeft, "", () => {
+        const deck = getDeck();
+        if (!deck || deck.bcLastSeed == null) return;
+        const targetSeed = Number(deck.bcLastSeed);
+        setWidgetValue(deck, deckField(deck, "seed"), targetSeed);
+        setWidgetValue(deck, deckField(deck, "seed_mode"), SEED_FIXED);
+        deck.bcSyncUI?.();
+        syncDockAndRangeUI();
+        flashNote(`🔒 已将种子固定为上次运行的 ${targetSeed}`);
+    }, "ap-chip-sw");
+    const dockLockTxt = el("span", dockLockBtn, "", "🔒 锁上次种子");
+
+    const dockRight = el("div", dockBar, "ap-dock-group");
+    const emptyRangeWrap = el("div", dockRight, "ap-dock-group");
+    el("span", emptyRangeWrap, "ap-dock-lbl", "范围");
+    const emptyRangeInput = el("input", emptyRangeWrap, "ap-mini-range ap-num");
+    emptyRangeInput.type = "text";
+    emptyRangeInput.placeholder = "全部/2-3";
+    emptyRangeInput.title = "纯文本 === 多段脚本下也可指定运行范围（如 2 或 2-3，留空跑全片）";
+    emptyRangeInput.oninput = () => onRangeInputEdit(emptyRangeInput);
+    emptyRangeInput.onchange = () => onRangeInputEdit(emptyRangeInput);
+
+    const dockPurgeBtn = btn(dockRight, "🧹 清显存", async e => {
+        e.stopPropagation();
+        dockPurgeBtn.disabled = true;
+        const oldTxt = dockPurgeBtn.textContent;
+        dockPurgeBtn.textContent = "清理中…";
+        try {
+            const res = await endpoint("purge", {});
+            const freeGb = res?.report?.vram_free_gb;
+            dockPurgeBtn.textContent = freeGb != null ? `✓ 空闲 ${freeGb}G` : "✓ 已清理";
+        } catch (err) {
+            dockPurgeBtn.textContent = "⚠ " + (err.message || "忙碌").slice(0, 10);
+        } finally {
+            setTimeout(() => { dockPurgeBtn.disabled = false; dockPurgeBtn.textContent = oldTxt; }, 2600);
+        }
+    }, "ap-dock-act");
+    dockPurgeBtn.title = "立即卸载驻留模型并清理 GPU 显存与系统内存（运行中每步也会自动清理）";
+
+    let caps = null;
+    fetchSharedEngineCaps().then(d => { caps = d; syncDockAndRangeUI(); }).catch(() => {});
+
+    let renderedCards = [];
+
+    function syncDockAndRangeUI() {
+        const deck = getDeck();
+        const hasDeck = !!deck;
+        const pack = parsePackObject(String(packW?.value ?? ""), true);
+        const hasPack = !!pack;
+        const total = hasPack ? pack.segments.length : 1;
+        const actIdx = hasPack ? Math.max(0, Math.min(total - 1, Number(pack.active_index) || 0)) : 0;
+        const curNo = actIdx + 1;
+        const padNo = String(curNo).padStart(2, "0");
+
+        const rangeVal = hasDeck ? String(deckField(deck, "shot_range")?.value ?? "").trim() : "";
+        const ctxVal = hasDeck ? String(deckField(deck, "context_frames")?.value || "5") : "5";
+        const solOn = hasDeck ? !!deckField(deck, "sol")?.value : false;
+        const lowOn = hasDeck ? !!deckField(deck, "low_vram")?.value : false;
+        const lastSeed = deck?.bcLastSeed;
+
+        emptyRangeWrap.hidden = hasPack;
+        for (const inp of [topRangeInput, emptyRangeInput]) {
+            inp.disabled = !hasDeck;
+            if (document.activeElement !== inp) inp.value = rangeVal;
+        }
+
+        if (hasPack) {
+            const preview = parseShotRangePreview(rangeVal, total);
+            const fromSpec = `${curNo}-${total}`;
+            const isAll = !rangeVal || (total > 1 && rangeVal === `1-${total}`);
+            const isOnly = rangeVal === String(curNo);
+            const isFrom = curNo > 1 && !isOnly && (rangeVal === fromSpec || rangeVal === `${curNo}-` || rangeVal === `${curNo}~`);
+
+            rngAllBtn.disabled = !hasDeck;
+            rngFromBtn.disabled = !hasDeck;
+            rngOnlyBtn.disabled = !hasDeck;
+            rngAllBtn.textContent = total > 1 ? `全片 1–${total}` : "全片";
+            rngFromBtn.textContent = `从 P${padNo} 起`;
+            rngOnlyBtn.textContent = `仅 P${padNo}`;
+            rngAllBtn.classList.toggle("active", isAll);
+            rngFromBtn.classList.toggle("active", isFrom);
+            rngOnlyBtn.classList.toggle("active", isOnly);
+
+            topRangeInput.classList.toggle("has-val", !!rangeVal && preview.valid);
+            topRangeInput.classList.toggle("invalid", !!rangeVal && !preview.valid);
+            topRangeInput.title = !preview.valid
+                ? `范围「${rangeVal}」超出当前总段数（共 ${total} 段），请改为 1–${total} 或留空跑全片`
+                : "支持手输单段如 2，或区间如 2-3，留空跑全片";
+
+            for (const item of renderedCards) {
+                const segNo = item.idx + 1;
+                const inRun = !preview.valid || (segNo >= preview.start && segNo <= preview.end);
+                item.card.classList.toggle("dimmed", !inRun);
+                item.skipTag.hidden = inRun;
+            }
+        } else {
+            emptyRangeInput.classList.toggle("has-val", !!rangeVal);
+            emptyRangeInput.classList.remove("invalid");
+        }
+
+        for (const [k, b] of Object.entries(dockCtxBtns)) {
+            b.disabled = !hasDeck;
+            b.classList.toggle("active", k === ctxVal);
+        }
+
+        dockSolBtn.disabled = !hasDeck;
+        dockSolBtn.classList.toggle("on", solOn && (!caps || caps.sol));
+        dockSolBtn.classList.toggle("warn", solOn && !!caps && !caps.sol);
+        dockSolTxt.textContent = !caps ? "SOL 加速" : caps.sol ? "SOL 加速" : (solOn ? "SOL 未装" : "SOL 加速");
+        dockSolBtn.title = caps
+            ? (caps.sol
+                ? `comfy-kitchen ${caps.kitchen} · CUDA 已就绪（点击开关稀疏注意力无损提速）`
+                : `comfy-kitchen ${caps.kitchen} · 当前环境未检测到 SOL CUDA 后端，运行时将自动回退标准注意力`)
+            : "SOL 稀疏注意力硬件加速开关";
+
+        dockLowBtn.disabled = !hasDeck;
+        dockLowBtn.classList.toggle("on", lowOn);
+
+        if (hasDeck && lastSeed != null) {
+            dockLockBtn.disabled = false;
+            const lastNum = Number(lastSeed);
+            const curFixed = deckField(deck, "seed_mode")?.value === SEED_FIXED && Number(deckField(deck, "seed")?.value) === lastNum;
+            dockLockBtn.classList.toggle("on", curFixed);
+            dockLockTxt.textContent = `🔒 ${curFixed ? "已锁" : "锁上次"} ${String(lastSeed).slice(-6)}`;
+            dockLockBtn.title = `点击将 02 画面规格台锁定为上次运行种子：${lastSeed}`;
+        } else {
+            dockLockBtn.disabled = true;
+            dockLockBtn.classList.remove("on");
+            dockLockTxt.textContent = "🔒 锁上次种子";
+            dockLockBtn.title = "运行过一次任务后，可在此一键锁定上次随机出的种子";
+        }
+    }
 
     function collectInitFirstPics() {
         const sc = findScriptNode(node);
@@ -2583,16 +3351,20 @@ function setupPackDeck(node) {
         const deck = findDeckNode(sc || node);
         const defSec = Number(deck?.widgets?.find(w => w.name === "default_sec")?.value ?? 5.0);
         const existing = readPackFromNode(node);
-        const firstPics = existing?.segments?.[0]?.pictures?.length ? existing.segments[0].pictures : collectInitFirstPics();
+        const activeExistingPics = existing?.segments?.[existing.active_index || 0]?.pictures;
+        const firstPics = activeExistingPics?.length
+            ? activeExistingPics
+            : (existing?.segments?.[0]?.pictures?.length ? existing.segments[0].pictures : collectInitFirstPics());
         const pack = parseFullScriptToPack(raw, defSec, firstPics, existing?.title || "全片自动分段");
         if (!pack) { flashNote("请先粘贴分镜提示词文本", true); return; }
-        // Preserve existing per-segment pictures & matching custom LoRA recipes when re-splitting!
+        // Preserve existing per-segment custom pictures, audios & matching custom LoRA recipes when re-splitting!
         if (existing?.segments?.length) {
             pack.segments.forEach((s, i) => {
                 const prevSeg = existing.segments[i];
                 if (!prevSeg) return;
-                if (prevSeg.pictures?.length && !s.pictures.length) s.pictures = [...prevSeg.pictures];
-                if (prevSeg.audios?.length && !s.audios.length) s.audios = [...prevSeg.audios];
+                if (Array.isArray(prevSeg.pictures) && prevSeg.pictures.length) s.pictures = [...prevSeg.pictures];
+                if (Array.isArray(prevSeg.audios) && prevSeg.audios.length) s.audios = [...prevSeg.audios];
+                if (prevSeg.seed != null) s.seed = prevSeg.seed;
                 if (s.lora_hint && prevSeg.recipe && normLoraNameKey(prevSeg.recipe.name) === normLoraNameKey(s.lora_hint)) {
                     s.recipe = structuredClone(prevSeg.recipe);
                     delete s.lora_hint;
@@ -2601,6 +3373,7 @@ function setupPackDeck(node) {
         }
         pasteOpen = false;
         lastPackSig = "";
+        sanitizeShotRangeForTotal(pack.segments.length);
         writePackToNode(node, pack, 1);
         const hasHints = pack.segments.some(s => !s.recipe && s.lora_hint);
         if (hasHints) {
@@ -2626,19 +3399,22 @@ function setupPackDeck(node) {
         let pack = readPackFromNode(node);
         if (!pack) {
             const curScript = String(sc?.widgets?.find(w => w.name === "script")?.value || "").trim();
+            const initPics = collectInitFirstPics();
             pack = {
                 format: PACK_FORMAT,
                 title: "多段场记",
                 active_index: 1,
                 segments: [
-                    {id: "seg_1", title: "第 1 段", duration: defSec, mode: "cut", prompt: curScript, pictures: collectInitFirstPics(), audios: []},
-                    {id: "seg_2", title: "第 2 段", duration: defSec, mode: "continue", prompt: "", pictures: [], audios: []}
+                    {id: "seg_1", title: "第 1 段", duration: defSec, mode: "cut", prompt: curScript, pictures: [...initPics], audios: []},
+                    {id: "seg_2", title: "第 2 段", duration: defSec, mode: "continue", prompt: "", pictures: [...initPics], audios: []}
                 ]
             };
         } else {
             const nextNo = pack.segments.length + 1;
-            const prevDur = pack.segments[pack.segments.length - 1]?.duration || defSec;
-            pack.segments.push({id: "seg_" + Date.now(), title: `第 ${nextNo} 段`, duration: prevDur, mode: "continue", prompt: "", pictures: [], audios: []});
+            const prevSeg = pack.segments[pack.segments.length - 1];
+            const prevDur = prevSeg?.duration || defSec;
+            const inheritPics = Array.isArray(prevSeg?.pictures) && prevSeg.pictures.length ? [...prevSeg.pictures] : collectInitFirstPics();
+            pack.segments.push({id: "seg_" + Date.now(), title: `第 ${nextNo} 段`, duration: prevDur, mode: "continue", prompt: "", pictures: inheritPics, audios: []});
             pack.active_index = pack.segments.length - 1;
         }
         pasteOpen = false;
@@ -2652,6 +3428,7 @@ function setupPackDeck(node) {
             const pack = await uploadPackBundle(fileObj, upProg);
             pasteOpen = false;
             lastPackSig = "";
+            sanitizeShotRangeForTotal(pack.segments.length);
             writePackToNode(node, pack, 1);
             flashNote(`已自动分工「${pack.title}」共 ${pack.segments.length} 段`);
         } catch (e) {
@@ -2667,10 +3444,14 @@ function setupPackDeck(node) {
 
     let lastPackSig = "";
     function renderPackUI() {
-        const pack = readPackFromNode(node);
-        const sig = JSON.stringify([pack, pasteOpen]);
-        if (sig === lastPackSig) return;
+        const rawPackStr = String(packW?.value ?? "");
+        const sig = (pasteOpen ? "1|" : "0|") + rawPackStr;
+        if (sig === lastPackSig) {
+            syncDockAndRangeUI();
+            return;
+        }
         lastPackSig = sig;
+        const pack = parsePackObject(rawPackStr);
 
         const showPaste = pasteOpen || !pack;
         pasteCard.hidden = !showPaste;
@@ -2686,11 +3467,17 @@ function setupPackDeck(node) {
         sumBar.hidden = !pack;
         segList.hidden = !pack;
         segList.replaceChildren();
-        if (!pack) return;
+        renderedCards = [];
+        if (!pack) {
+            syncDockAndRangeUI();
+            return;
+        }
 
         const totalSec = pack.segments.reduce((a, b) => a + (Number(b.duration) || 5), 0);
         const customCnt = pack.segments.filter(s => s?.recipe && typeof s.recipe === "object").length;
-        sumTxt.textContent = `${pack.title || "多段场记"} · 共 ${pack.segments.length} 段 · ${totalSec.toFixed(1)}s` + (customCnt ? ` · ${customCnt}段独立LoRA` : "");
+        const summaryLabel = `${pack.title || "多段场记"} · 共 ${pack.segments.length} 段 · ${totalSec.toFixed(1)}s` + (customCnt ? ` · ${customCnt}段独立LoRA` : "");
+        sumTxt.textContent = summaryLabel;
+        sumTxt.title = summaryLabel;
 
         pack.segments.forEach((seg, idx) => {
             const isAct = idx === pack.active_index;
@@ -2701,8 +3488,12 @@ function setupPackDeck(node) {
             idxBox.style.cssText = "width:44px;height:44px;border-radius:12px;font-size:15.5px;";
 
             const meta = el("div", card, "ap-seg-meta");
-            const titleEl = el("div", meta, "ap-seg-title", seg.title || `第 ${idx + 1} 段`);
+            const titleEl = el("div", meta, "ap-seg-title");
             titleEl.style.fontSize = "16px";
+            el("span", titleEl, "", seg.title || `第 ${idx + 1} 段`);
+            const skipTag = el("span", titleEl, "ap-seg-skip-tag", "本次跳过");
+            skipTag.hidden = true;
+
             const pCount = (seg.pictures || []).length;
             const aCount = (seg.audios || []).length;
             const snippet = String(seg.prompt || "").replace(/\s+/g, " ").trim();
@@ -2750,6 +3541,23 @@ function setupPackDeck(node) {
             mBtn.style.cssText = "height:44px !important;padding:0 15px !important;border-radius:12px !important;font-size:13.5px !important;";
             mBtn.disabled = idx === 0;
 
+            const rerollBtn = btn(card, "🎲 重抽", async e => {
+                e.stopPropagation();
+                rerollBtn.disabled = true;
+                const oldLbl = rerollBtn.textContent;
+                rerollBtn.textContent = "⏳ 入队…";
+                try {
+                    const {segNo} = await rerollSingleSegment(node, idx);
+                    flashNote(`🎲 已提交第 ${String(segNo).padStart(2, "0")} 段单独重抽（新种子 · 有匹配历史时衔接并重拼）`);
+                } catch (err) {
+                    flashNote("单段重抽提交失败: " + (err.message || err), true);
+                } finally {
+                    setTimeout(() => { rerollBtn.disabled = false; rerollBtn.textContent = oldLbl; }, 1200);
+                }
+            }, "ap-num");
+            rerollBtn.style.cssText = "height:44px !important;padding:0 13px !important;border-radius:12px !important;font-size:13px !important;font-weight:750 !important;";
+            rerollBtn.title = "仅重抽本段（新种子；有同项目历史时重拼完整成片）";
+
             card.onclick = () => {
                 if (pack.active_index === idx) return;
                 const dir = idx > pack.active_index ? 1 : -1;
@@ -2760,11 +3568,14 @@ function setupPackDeck(node) {
             card.oncontextmenu = e => {
                 e.preventDefault();
                 if (localizedConfirm(`删除「${seg.title}」？`)) {
-                    if (pack.segments.length <= 1) writePackToNode(node, null);
-                    else {
+                    if (pack.segments.length <= 1) {
+                        sanitizeShotRangeForTotal(0);
+                        writePackToNode(node, null);
+                    } else {
                         pack.segments.splice(idx, 1);
                         pack.active_index = Math.min(pack.segments.length - 1, pack.active_index);
                         lastPackSig = "";
+                        sanitizeShotRangeForTotal(pack.segments.length);
                         writePackToNode(node, pack, -1);
                     }
                 }
@@ -2792,7 +3603,11 @@ function setupPackDeck(node) {
                     flashNote("上传失败: " + err.message, true);
                 }
             });
+
+            renderedCards.push({idx, card, skipTag});
         });
+
+        syncDockAndRangeUI();
     }
 
     wrap.addEventListener("dragover", e => { e.preventDefault(); e.stopPropagation(); });
@@ -2837,6 +3652,22 @@ function setupScriptDeck(node) {
     packNavTxt.style.fontSize = "14px";
     const nextSegBtn = action(packNav, "right", "", () => stepPackSegment(1), "", "下一段");
     nextSegBtn.style.cssText = "width:34px !important;height:34px !important;";
+    const navRerollBtn = btn(packNav, "🎲 重抽", async e => {
+        e.stopPropagation();
+        const ctx = getPackCtx();
+        if (!ctx) return;
+        navRerollBtn.disabled = true;
+        try {
+            const {segNo} = await rerollSingleSegment(node, ctx.idx);
+            setRefInfo(`🎲 已提交第 ${String(segNo).padStart(2, "0")} 段单独重抽（新种子 · 自动接上段尾帧）`);
+        } catch (err) {
+            setRefInfo("重抽失败: " + (err.message || err), true);
+        } finally {
+            setTimeout(() => { navRerollBtn.disabled = false; }, 1200);
+        }
+    });
+    navRerollBtn.style.cssText = "height:34px !important;padding:0 11px !important;border-radius:9px !important;font-size:12.5px !important;font-weight:750 !important;";
+    navRerollBtn.title = "仅重抽当前显示的这一段（自动换新种子并衔接上段尾帧）";
     banner.append(packNav);
 
     // Clean ⋯ Overflow Menu (Holds Audio drawer, Toggle/Clear All Images, Delete Current Segment)
@@ -2919,7 +3750,15 @@ function setupScriptDeck(node) {
     const refKicker = el("div", refHead, "ap-kicker");
     icon(refKicker, "photo", 17);
     const refKickerTxt = el("span", refKicker, "", "参考图");
-    const refCountPill = el("span", refHead, "ap-pill ap-num", "0 图");
+    const refHeadRight = el("div", refHead, "ap-row");
+    refHeadRight.style.gap = "8px";
+    const pureTextToggleBtn = btn(refHeadRight, "停用参考 · 纯文字", e => {
+        e.stopPropagation();
+        toggleAllImages();
+    });
+    pureTextToggleBtn.style.cssText = "height:28px;padding:0 10px;border-radius:999px;font-size:12px;font-weight:700;";
+    pureTextToggleBtn.hidden = true;
+    const refCountPill = el("span", refHeadRight, "ap-pill ap-num", "0 图 · 纯文字直出");
 
     const upProg = makeUploadProgress(refCard);
     const refStrip = el("div", refCard, "ap-ref-strip");
@@ -2977,8 +3816,14 @@ function setupScriptDeck(node) {
     function setSlotMode(monitor, key, on, defer = false) {
         const src = getRefSourceNode(monitor, key);
         if (!src) return;
+        if (on && (src.type === "LoadImage" || src.type === "LoadAudio")) {
+            const fname = src.type === "LoadImage" ? "image" : "audio";
+            const w = src.widgets?.find(x => x.name === fname);
+            if (!isValidRefAssetValue(w?.value)) on = false;
+        }
         node.graph?.beforeChange?.();
         src.mode = on ? 0 : 4;
+        if (!on && !isValidRefAssetValue(src.widgets?.[0]?.value) && src.imgs) src.imgs = null;
         node.graph?.afterChange?.();
         if (!defer) {
             redraw(src);
@@ -3161,8 +4006,12 @@ function setupScriptDeck(node) {
             const src = getRefSourceNode(monitor, key);
             if (!src) return;
             const val = src.widgets?.find(w => w.name === "audio")?.value;
-            if (!val && src.mode !== 0) af.click();
-            else setSlotMode(monitor, key, src.mode !== 0);
+            if (!isValidRefAssetValue(val)) {
+                if (src.mode === 0) setSlotMode(monitor, key, false);
+                af.click();
+            } else {
+                setSlotMode(monitor, key, src.mode !== 0);
+            }
         };
         af.onchange = () => {
             const f = af.files?.[0]; af.value = "";
@@ -3199,7 +4048,10 @@ function setupScriptDeck(node) {
                 a.upBtn.disabled = false;
             }
             if (auds.length > 0 && audioRow.hidden) audioRow.hidden = false;
-            refCountPill.textContent = auds.length > 0 ? `${pics.length} 图 · ${auds.length} 音` : `${pics.length} 图`;
+            pureTextToggleBtn.hidden = true;
+            refCountPill.textContent = auds.length > 0
+                ? `${pics.length} 图 · ${auds.length} 音`
+                : (pics.length > 0 ? `${pics.length} 图` : "0 图 · 纯文字直出");
             refCountPill.className = "ap-pill ap-num" + (pics.length || auds.length ? " blue" : "");
 
             const sig = "PACK:" + ctx.idx + ":" + JSON.stringify([pics, auds]);
@@ -3268,6 +4120,7 @@ function setupScriptDeck(node) {
 
         const monitor = findMonitorNode(node);
         if (!monitor) {
+            pureTextToggleBtn.hidden = true;
             if (lastRefSig !== "NONE") {
                 lastRefSig = "NONE";
                 refStrip.replaceChildren();
@@ -3277,28 +4130,45 @@ function setupScriptDeck(node) {
             }
             return;
         }
+        syncAndHookManagedRefSlots(monitor);
         const imgs = [];
-        let activeImg = 0, activeAud = 0;
+        let activeImg = 0, activeAud = 0, boundImgCount = 0;
         for (let i = 1; i <= 9; i++) {
             const src = getRefSourceNode(monitor, "picture_" + i);
-            const val = src?.widgets?.find(w => w.name === "image")?.value || "";
-            const enabled = !!src && src.mode === 0;
+            const rawVal = src?.widgets?.find(w => w.name === "image")?.value || "";
+            const val = isValidRefAssetValue(rawVal) ? String(rawVal).trim() : "";
+            const editable = src?.type === "LoadImage";
+            const enabled = !!src && src.mode === 0 && (val !== "" || !editable);
+            if (val) boundImgCount++;
             if (enabled) activeImg++;
-            if (val || enabled) imgs.push({idx: i, key: "picture_" + i, val, enabled, editable: src?.type === "LoadImage"});
+            if (val || enabled) imgs.push({idx: i, key: "picture_" + i, val, enabled, editable});
         }
         const audSnap = [];
         for (const a of audioChips) {
             const src = getRefSourceNode(monitor, a.key);
-            const val = src?.widgets?.find(w => w.name === "audio")?.value || "";
-            const enabled = !!src && src.mode === 0;
+            const rawVal = src?.widgets?.find(w => w.name === "audio")?.value || "";
+            const val = isValidRefAssetValue(rawVal) ? String(rawVal).trim() : "";
+            const editable = src?.type === "LoadAudio";
+            const enabled = !!src && src.mode === 0 && (val !== "" || !editable);
             if (enabled) activeAud++;
             a.chip.classList.toggle("enabled", enabled);
             a.nameEl.textContent = val ? basename(val) : "拖入参考音频";
-            a.upBtn.disabled = !src || src.type !== "LoadAudio";
+            a.upBtn.disabled = !src || !editable;
             audSnap.push(val + ":" + (enabled ? 1 : 0));
         }
         if (activeAud > 0 && audioRow.hidden) audioRow.hidden = false;
-        refCountPill.textContent = activeAud > 0 ? activeImg + " 图 · " + activeAud + " 音" : activeImg + " 图";
+        if (boundImgCount > 0) {
+            pureTextToggleBtn.hidden = false;
+            pureTextToggleBtn.textContent = activeImg > 0 ? "停用参考 · 纯文字" : "恢复启用参考图";
+            pureTextToggleBtn.title = activeImg > 0
+                ? "一键暂时关闭全部参考图节点，直接进行纯文字生成（图片不删除）"
+                : "一键重新开启已导入的参考图节点";
+        } else {
+            pureTextToggleBtn.hidden = true;
+        }
+        refCountPill.textContent = activeAud > 0
+            ? `${activeImg} 图 · ${activeAud} 音`
+            : (activeImg > 0 ? `${activeImg} 图` : "0 图 · 纯文字直出");
         refCountPill.className = "ap-pill ap-num" + (activeImg || activeAud ? " blue" : "");
 
         const sig = JSON.stringify([imgs.map(x => [x.idx, x.val, x.enabled, x.editable]), audSnap]);
@@ -3338,12 +4208,24 @@ function setupScriptDeck(node) {
                     const m = findMonitorNode(node);
                     const s = getRefSourceNode(m, item.key);
                     const w = s?.widgets?.find(y => y.name === "image");
-                    if (w) { w.value = ""; w.callback?.("", app.canvas, s); }
+                    if (w) {
+                        _bunnyInternalRefWrite = true;
+                        try { w.value = ""; } finally { _bunnyInternalRefWrite = false; }
+                        w.callback?.("", app.canvas, s);
+                    }
                     setSlotMode(m, item.key, false);
                 }, "", "清空");
             }
 
-            tile.onclick = () => setSlotMode(findMonitorNode(node), item.key, !item.enabled);
+            tile.onclick = () => {
+                if (!item.val && item.editable) {
+                    setSlotMode(findMonitorNode(node), item.key, false);
+                    replaceSlotIdx = item.idx;
+                    singleReplaceInput.click();
+                    return;
+                }
+                setSlotMode(findMonitorNode(node), item.key, !item.enabled);
+            };
             tile.addEventListener("dragover", e => { e.preventDefault(); e.stopPropagation(); tile.classList.add("dragover"); });
             tile.addEventListener("dragleave", () => tile.classList.remove("dragover"));
             tile.addEventListener("drop", e => {
@@ -3448,6 +4330,14 @@ function setupDeck(node) {
     el("i", pfDot);
     const pfTitleTxt = el("span", pfDot, "", "就绪");
     const pfLine = el("span", pfBar, "ap-pf-line ap-grow", "—");
+    const rangeBadgeBtn = btn(pfBar, "", () => {
+        setWidgetValue(node, field("shot_range"), "");
+        syncUI();
+        findPackNode(findScriptNode(node) || node)?.bcSyncUI?.();
+    }, "ap-pill blue ap-num");
+    rangeBadgeBtn.style.cssText = "height:28px !important;padding:0 11px !important;cursor:pointer;font-size:12.5px !important;font-weight:750 !important;";
+    rangeBadgeBtn.title = "当前仅渲染指定分段范围 · 点击恢复渲染全片";
+    rangeBadgeBtn.hidden = true;
 
     // Aspect Ratio Card: 3 Core Giant Buttons (16:9 / 9:16 / 21:9) + "更多 ▾"
     const CORE_ASPECTS = ["16:9", "9:16", "21:9"];
@@ -3565,6 +4455,7 @@ function setupDeck(node) {
         const curRandom = field("seed_mode")?.value === SEED_RANDOM;
         setWidgetValue(node, field("seed_mode"), curRandom ? SEED_FIXED : SEED_RANDOM);
         syncUI();
+        findPackNode(findScriptNode(node) || node)?.bcSyncUI?.();
         if (curRandom) seedInput.focus();
     }, "ap-big-btn");
     seedModeBtn.style.minWidth = "132px";
@@ -3576,7 +4467,11 @@ function setupDeck(node) {
     el("span", seedWrap, "ap-seed-badge", "随机");
 
     seedInput.addEventListener("input", () => {
-        if (field("seed_mode")?.value === SEED_RANDOM) { setWidgetValue(node, field("seed_mode"), SEED_FIXED); syncUI(); }
+        if (field("seed_mode")?.value === SEED_RANDOM) {
+            setWidgetValue(node, field("seed_mode"), SEED_FIXED);
+            syncUI();
+            findPackNode(findScriptNode(node) || node)?.bcSyncUI?.();
+        }
     });
     seedInput.addEventListener("change", () => {
         const raw = seedInput.value.trim();
@@ -3585,18 +4480,37 @@ function setupDeck(node) {
         if (field("seed_mode")?.value !== SEED_FIXED) setWidgetValue(node, field("seed_mode"), SEED_FIXED);
         setWidgetValue(node, field("seed"), parsed);
         syncUI();
+        findPackNode(findScriptNode(node) || node)?.bcSyncUI?.();
     });
 
     const rollBtn = action(seedRow, "dice", "换一个", () => {
         setWidgetValue(node, field("seed"), randomSeed48());
         setWidgetValue(node, field("seed_mode"), SEED_FIXED);
         syncUI();
+        findPackNode(findScriptNode(node) || node)?.bcSyncUI?.();
     }, "ap-big-btn", "摇出新种子并自动固定");
 
-    // Collapsible Advanced Engine & Lock-Last Drawer
+    // Collapsible Advanced Engine & Instant VRAM/RAM Purge Bar
     const footBar = el("div", wrap, "ap-foot-bar");
     icon(footBar, "tune", 16);
-    const footSummary = el("span", footBar, "ap-note ap-grow ap-num", "续接 5帧 · SOL");
+    const footSummary = el("span", footBar, "ap-note ap-grow ap-num", "续接 5帧 · SOL · 每步自动清显存");
+    const quickPurgeBtn = btn(footBar, "🧹 清显存", async e => {
+        e.stopPropagation();
+        quickPurgeBtn.disabled = true;
+        const oldTxt = quickPurgeBtn.textContent;
+        quickPurgeBtn.textContent = "清理中…";
+        try {
+            const res = await endpoint("purge", {});
+            const freeGb = res?.report?.vram_free_gb;
+            quickPurgeBtn.textContent = freeGb != null ? `✓ 空闲 ${freeGb}G` : "✓ 已清理";
+        } catch (err) {
+            quickPurgeBtn.textContent = "⚠ " + (err.message || "忙碌").slice(0, 10);
+        } finally {
+            setTimeout(() => { quickPurgeBtn.disabled = false; quickPurgeBtn.textContent = oldTxt; }, 2600);
+        }
+    });
+    quickPurgeBtn.style.cssText = "height:32px !important;padding:0 12px !important;border-radius:999px !important;font-size:12.5px !important;font-weight:750 !important;";
+    quickPurgeBtn.title = "立即卸载驻留模型并清理显存与系统内存（运行中每步也会自动清理）";
     const footChevron = el("span", footBar, "ap-kicker", "高级");
     const footArrow = icon(footChevron, "down", 15);
     footArrow.style.transition = "transform .18s ease";
@@ -3618,9 +4532,11 @@ function setupDeck(node) {
     el("span", dr1, "ap-grow");
     el("span", dr1, "ap-kicker", "分段范围");
     const rangeInput = el("input", dr1);
-    rangeInput.type = "text"; rangeInput.placeholder = "全部 / 2-4";
-    rangeInput.style.width = "130px";
-    rangeInput.onchange = () => { setWidgetValue(node, field("shot_range"), rangeInput.value.trim()); syncUI(); };
+    rangeInput.type = "text"; rangeInput.placeholder = "全部 / 2 或 2-4";
+    rangeInput.style.width = "136px";
+    const commitRangeInput = () => { setWidgetValue(node, field("shot_range"), rangeInput.value.trim()); syncUI(); };
+    rangeInput.oninput = commitRangeInput;
+    rangeInput.onchange = commitRangeInput;
 
     const dr2 = el("div", drawer, "ap-row");
     const lowToggle = el("div", dr2, "ap-switch");
@@ -3648,14 +4564,7 @@ function setupDeck(node) {
     const shareBtn = action(dr2, "copy", "导出包", async () => {
         shareBtn.disabled = true;
         try {
-            const linkedLora = getLinkedInputNode(node, "recipe_in") || getLinkedInputNode(node, "recipe");
-            const loraNode = (linkedLora?.type === "BunnyCombatLoRA" ? linkedLora : null) || findNodeByType(node.graph, "BunnyCombatLoRA");
-            const rawRecipe = loraNode?.widgets?.find(w => w.name === "recipe")?.value ?? field("recipe")?.value ?? "";
-            const recipe = cleanRecipe(JSON.parse(String(rawRecipe).replace(/^\uFEFF/, "")));
-            const data = await app.graphToPrompt();
-            const workflow = JSON.parse(JSON.stringify(data.workflow));
-            const archive = await endpoint("share", {workflow, recipe});
-            download(archive, "BUNNY_" + filename(recipe.name) + ".zip");
+            await exportWorkflowShareArchive(node);
             engineBadge.textContent = "已导出 (.zip)";
         } catch (e) {
             engineBadge.textContent = "导出失败: " + e.message;
@@ -3666,7 +4575,7 @@ function setupDeck(node) {
     shareBtn.style.height = "38px";
 
     let caps = null;
-    endpoint("engine").then(d => { caps = d; syncUI(); }).catch(() => {});
+    fetchSharedEngineCaps().then(d => { caps = d; syncUI(); }).catch(() => {});
 
     function getActiveScriptText() {
         const linked = getLinkedInputNode(node, "script_in") || getLinkedInputNode(node, "script");
@@ -3724,8 +4633,10 @@ function setupDeck(node) {
             b.classList.toggle("active", k === ctxVal);
             b.classList.toggle("blue", k === ctxVal);
         }
-        const rangeVal = String(field("shot_range")?.value ?? "");
+        const rangeVal = String(field("shot_range")?.value ?? "").trim();
         if (document.activeElement !== rangeInput) rangeInput.value = rangeVal;
+        rangeBadgeBtn.hidden = !rangeVal;
+        if (rangeVal) rangeBadgeBtn.textContent = `🎯 仅跑段 ${rangeVal} ✕`;
 
         const lowOn = !!field("low_vram")?.value;
         const solOn = !!field("sol")?.value;
@@ -3736,7 +4647,10 @@ function setupDeck(node) {
         if (caps) engineBadge.textContent = "kitchen " + caps.kitchen + (caps.cuda ? " · CUDA" : "");
 
         const solShort = !solOn ? "SOL 关" : !caps ? "SOL" : caps.sol ? "SOL 开" : "SOL 无";
-        footSummary.textContent = "续接 " + ctxVal + "帧 · " + (rangeVal ? "段 " + rangeVal + " · " : "") + solShort + " · " + (lowOn ? "低显存" : "标准");
+        footSummary.textContent = "续接 " + ctxVal + "帧 · " + (rangeVal ? "段 " + rangeVal + " · " : "") + solShort + " · 每步自动清显存";
+        const hasPackPanel = !!findPackNode(findScriptNode(node) || node);
+        footBar.hidden = hasPackPanel;
+        if (hasPackPanel) drawer.hidden = true;
 
         const mon = findMonitorNode(node);
         let activeRefCnt = 0;
@@ -4215,12 +5129,14 @@ function setupLoraDeck(node) {
             const line = el("div", listWrap, "ap-fader-row" + (!on ? " muted" : "") + (issue && on ? " missing" : ""));
 
             const sw = btn(line, "", () => {
-                const k = rowKey(row);
+                const scopeCtx = getLoraPackCtx();
+                const scopePrefix = scopeCtx?.isCustom ? ("seg:" + (scopeCtx.seg?.id || scopeCtx.idx) + "|") : "global|";
+                const k = scopePrefix + rowKey(row);
                 if (row.a || row.b) {
                     node.properties.bcMuted[k] = [row.a, row.b];
                     row.a = 0; row.b = 0;
                 } else {
-                    const saved = node.properties.bcMuted[k];
+                    const saved = node.properties.bcMuted[k] || node.properties.bcMuted[rowKey(row)];
                     row.a = saved ? saved[0] : 0.5;
                     row.b = saved ? saved[1] : 0;
                 }
@@ -4332,13 +5248,15 @@ function setupLoraDeck(node) {
 // ============================================================================
 function syncLastSeedToDeck(monitorNode, baseSeed) {
     if (baseSeed == null) return;
-    const rawIn = monitorNode?.type === "BunnyCombatPlayer" ? getLinkedInputNode(monitorNode, "video_path") : monitorNode;
-    const h3Node = (rawIn?.type === "BunnyCombatH3" ? rawIn : null) || findNodeByType(monitorNode?.graph, "BunnyCombatH3");
+    let cur = monitorNode?.type === "BunnyCombatPlayer" ? getLinkedInputNode(monitorNode, "video_path") : monitorNode;
+    if (cur?.type === "BunnyCombatMemoryClean") cur = getLinkedInputNode(cur, "video_path");
+    const h3Node = (cur?.type === "BunnyCombatH3" ? cur : null) || findNodeByType(monitorNode?.graph, "BunnyCombatH3");
     const rawDeck = getLinkedInputNode(h3Node, "plan");
     const deck = (rawDeck?.type === "BunnyCombatDeck" ? rawDeck : null) || findNodeByType(monitorNode?.graph, "BunnyCombatDeck");
     if (deck) {
         deck.bcLastSeed = baseSeed;
         deck.bcSyncUI?.();
+        findPackNode(findScriptNode(deck) || deck)?.bcSyncUI?.();
     }
 }
 
@@ -4354,58 +5272,22 @@ function panel(node, isStandalonePlayer = false) {
     const headTitle = el("span", topRow, "ap-grow ap-note ap-num", "");
     headTitle.style.cssText = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
 
-    // Completed files remain accessible even after the next queued job starts
-    // or the server is restarted. No change to active generation or its files.
-    const historyRow = el("div", wrap, "ap-row");
-    const historySelect = el("select", historyRow, "ap-grow");
-    historySelect.title = "历史成片";
-    historySelect.append(new Option("点击刷新成片库", ""));
-    const historyStatus = el("span", historyRow, "ap-note", "");
-    let historyFilms = [];
-    const reloadFilms = async () => {
-        historyStatus.textContent = "读取中…";
+    const monPurgeBtn = btn(topRow, "🧹 清显存", async () => {
+        monPurgeBtn.disabled = true;
+        const oldTxt = monPurgeBtn.textContent;
+        monPurgeBtn.textContent = "清理中…";
         try {
-            let films = [];
-            const response = await api.fetchApi("/bunny-combat/v1/films", {cache:"no-store"});
-            if (response.ok) {
-                films = (await response.json()).films || [];
-            } else {
-                // Works with the previous backend while jobs are still running.
-                const h = await api.fetchApi("/history?max_items=100", {cache:"no-store"});
-                if (!h.ok) throw new Error("HTTP " + h.status);
-                const seen = new Set();
-                for (const job of Object.values(await h.json()).reverse()) {
-                    for (const o of Object.values(job.outputs || {})) {
-                        const event = o?.bunny?.[0];
-                        if (!event?.final || !event?.status) continue;
-                        const run = event.final.subfolder;
-                        if (seen.has(run)) continue;
-                        seen.add(run);
-                        films.push({...event, run:run.split("/").pop()});
-                    }
-                }
-            }
-            historyFilms = films;
-            historySelect.replaceChildren(new Option("选择已完成视频", ""));
-            for (let i = 0; i < films.length; i++) {
-                const f = films[i];
-                const seconds = (Number(f.status?.total || 0) / 24).toFixed(2);
-                historySelect.append(new Option(f.run + " · " + seconds + "s", String(i)));
-            }
-            historyStatus.textContent = films.length + " 部";
-        } catch (e) {
-            historyStatus.textContent = "读取失败";
-            console.warn("BUNNY completed films", e);
+            const res = await endpoint("purge", {});
+            const freeGb = res?.report?.vram_free_gb;
+            monPurgeBtn.textContent = freeGb != null ? `✓ 空闲 ${freeGb}G` : "✓ 已清理";
+        } catch (err) {
+            monPurgeBtn.textContent = "⚠ " + (err.message || "运行中").slice(0, 10);
+        } finally {
+            setTimeout(() => { monPurgeBtn.disabled = false; monPurgeBtn.textContent = oldTxt; }, 2600);
         }
-    };
-    const historyBtn = el("button", historyRow, "ap-big-btn", "刷新成片库");
-    historyBtn.type = "button";
-    historyBtn.onclick = reloadFilms;
-    historySelect.onchange = () => {
-        if (historySelect.value === "") return;
-        const event = historyFilms[Number(historySelect.value)];
-        if (event?.final && event?.status) update(event);
-    };
+    });
+    monPurgeBtn.style.cssText = "height:34px !important;padding:0 13px !important;border-radius:999px !important;font-size:12.5px !important;font-weight:750 !important;";
+    monPurgeBtn.title = "立即清理 GPU 显存与系统内存";
 
     const progTrack = el("div", wrap, "ap-prog-track");
     const progFill = el("div", progTrack, "ap-prog-fill");
@@ -4452,7 +5334,11 @@ function panel(node, isStandalonePlayer = false) {
 
     const singleStage = el("div", singleWrap, "ap-cinema-stage");
     const mainVideo = el("video", singleStage);
-    mainVideo.controls = true; mainVideo.playsInline = true; mainVideo.preload = "metadata";
+    mainVideo.controls = false;
+    mainVideo.hidden = true;
+    mainVideo.style.display = "none";
+    mainVideo.playsInline = true;
+    mainVideo.preload = "metadata";
 
     const liveImg = el("img", singleStage);
     liveImg.style.cssText = "display:none;width:100%;height:100%;max-height:560px;object-fit:contain;background:#050608;cursor:zoom-in;";
@@ -4466,16 +5352,59 @@ function panel(node, isStandalonePlayer = false) {
 
     const emptyHolder = el("div", singleStage, "ap-cinema-empty");
     icon(emptyHolder, "film", 36);
-    el("span", emptyHolder, "ap-note", "等待成片");
+    const emptyNote = el("span", emptyHolder, "ap-note", "等待成片");
 
     const telemetry = el("div", wrap, "ap-note ap-num", "");
     telemetry.hidden = true;
 
+    function hideMainVideo(noteTxt = "等待成片") {
+        mainVideo.pause();
+        mainVideo.controls = false;
+        mainVideo.hidden = true;
+        mainVideo.style.display = "none";
+        emptyNote.textContent = noteTxt;
+        if (activeTab !== "live") singleStage.classList.remove("has-src");
+    }
+
+    function revealMainVideoIfReady() {
+        if (activeTab === "live") return;
+        const expected = urls[activeTab];
+        if (!expected || mainVideo.getAttribute("src") !== expected) return;
+        if (mainVideo.readyState >= 1 && mainVideo.videoWidth > 0) {
+            mainVideo.hidden = false;
+            mainVideo.style.display = "block";
+            mainVideo.controls = true;
+            singleStage.classList.add("has-src");
+        }
+    }
+
+    mainVideo.addEventListener("loadedmetadata", revealMainVideoIfReady);
+    mainVideo.addEventListener("loadeddata", revealMainVideoIfReady);
+    mainVideo.addEventListener("error", () => {
+        if (activeTab !== "live" && mainVideo.getAttribute("src")) {
+            hideMainVideo("视频暂不可用");
+        }
+    });
+
     function setSrc(v, url) {
-        if (v.getAttribute("src") === url) return;
-        v.pause();
-        if (url) v.setAttribute("src", url);
-        else v.removeAttribute("src");
+        if (!url) {
+            hideMainVideo("等待成片");
+            if (v.hasAttribute("src")) {
+                v.removeAttribute("src");
+                v.load();
+            }
+            return;
+        }
+        if (v.getAttribute("src") === url) {
+            if (v.readyState >= 1 && v.videoWidth > 0) {
+                revealMainVideoIfReady();
+            } else {
+                hideMainVideo("正在载入视频…");
+            }
+            return;
+        }
+        hideMainVideo("正在载入视频…");
+        v.setAttribute("src", url);
         v.load();
     }
 
@@ -4488,18 +5417,20 @@ function panel(node, isStandalonePlayer = false) {
         picker.hidden = k !== "current" || picker.options.length === 0;
         if (k === "live") {
             mainVideo.pause();
+            mainVideo.controls = false;
+            mainVideo.hidden = true;
             mainVideo.style.display = "none";
+            emptyNote.textContent = "等待成片";
             liveImg.style.display = liveBlobUrl ? "block" : "none";
             livePill.style.display = liveBlobUrl ? "inline-flex" : "none";
             singleStage.classList.toggle("has-src", !!liveBlobUrl);
+            dlBtn.disabled = !(urls.final || urls.current);
             return;
         }
         liveImg.style.display = "none";
         livePill.style.display = "none";
-        mainVideo.style.display = "block";
         const src = urls[k];
         setSrc(mainVideo, src);
-        singleStage.classList.toggle("has-src", !!src);
         dlBtn.disabled = !src;
     }
 
@@ -4517,6 +5448,7 @@ function panel(node, isStandalonePlayer = false) {
 
     function clearAll() {
         picker.replaceChildren(); picker.hidden = true;
+        if (tabs.final?.lastElementChild) tabs.final.lastElementChild.textContent = "最终成片";
         clearLiveFrame();
         for (const k of Object.keys(urls)) {
             urls[k] = null; tabs[k]?.classList.remove("has-video");
@@ -4574,12 +5506,14 @@ function panel(node, isStandalonePlayer = false) {
         progFill.style.width = pct + "%";
 
         statusBadge.className = "ap-pill " + (d.final ? "green" : "amber");
-        statusText.textContent = d.final ? "全部完成" : (s.reused ? "缓存复用 " : "渲染中 ") + s.position + "/" + s.count;
+        statusText.textContent = d.final ? (d.range_only ? "所选范围完成（未重拼）" : "全部完成") : (s.reused ? "缓存复用 " : "渲染中 ") + s.position + "/" + s.count;
+        if (d.final && tabs.final?.lastElementChild) tabs.final.lastElementChild.textContent = d.range_only ? "范围成片" : "最终成片";
 
+        const cleanFree = s.cleanup?.vram_free_gb != null ? ` · 🧹已清显存(余${s.cleanup.vram_free_gb}G)` : "";
         headTitle.textContent =
             "第 " + s.shot + " 段 · " + s.size.join("×") + " · " + s.join + (s.context ? " " + s.context + "帧" : "") +
             (s.total ? " · 累计 " + (s.total / 24).toFixed(2) + "s" : "") +
-            (s.hits ? " · 复用 " + s.hits + " 段" : "");
+            (s.hits ? " · 复用 " + s.hits + " 段" : "") + cleanFree;
 
         if (s.engine) {
             const e = s.engine;
@@ -4591,7 +5525,16 @@ function panel(node, isStandalonePlayer = false) {
         }
 
         const toUrl = p => api.apiURL("/view?" + new URLSearchParams(p).toString());
-        if (d.current) {
+        if (Array.isArray(d.all_shots) && d.all_shots.length) {
+            picker.replaceChildren();
+            const focusShot = Number(d.rerolled_shot || s.shot || 0);
+            let selIdx = d.all_shots.length - 1;
+            d.all_shots.forEach((item, idx) => {
+                picker.add(new Option("第 " + item.shot + " 段", toUrl(item.file)));
+                if (Number(item.shot) === focusShot) selIdx = idx;
+            });
+            picker.selectedIndex = selIdx;
+        } else if (d.current) {
             const first = s.shot - s.position + 1;
             if (picker.options.length > s.position || (picker.options.length && !picker.options[0].value.includes(encodeURIComponent(d.current.subfolder)))) {
                 picker.replaceChildren();
@@ -4609,12 +5552,18 @@ function panel(node, isStandalonePlayer = false) {
                 tabs[k].classList.add("has-video");
             }
         }
-        if (d.final) selectTab("final");
-        else if (d.current) selectTab("current");
-        else if (d.cumulative && activeTab === "cumulative") selectTab("cumulative");
+        if (d.rerolled_shot && d.current) {
+            statusText.textContent = d.range_only ? "范围重抽完成（无匹配历史）" : `第 ${d.rerolled_shot} 段重抽完成`;
+            selectTab("current");
+        } else if (d.final) {
+            selectTab("final");
+        } else if (d.current) {
+            selectTab("current");
+        } else if (d.cumulative && activeTab === "cumulative") {
+            selectTab("cumulative");
+        }
     };
 
-    void reloadFilms();
     elements.set(node, update);
     const receive = ({detail: d}) => {
         if (String(node.id) === String(d.node)) {
@@ -4668,6 +5617,22 @@ function panel(node, isStandalonePlayer = false) {
 // Graph Compatibility Repair & Extension Registration
 // ============================================================================
 function repairCombatGraph(graph) {
+    _bunnyConfiguringDepth++;
+    clearTimeout(_bunnyConfigSafetyTimer);
+    _bunnyConfigSafetyTimer = setTimeout(() => { _bunnyConfiguringDepth = 0; }, 1200);
+    _savedRefNodeSnap.clear();
+    if (Array.isArray(graph?.nodes)) {
+        for (const n of graph.nodes) {
+            if (n && (n.type === "LoadImage" || n.type === "LoadAudio")) {
+                const rawVal = Array.isArray(n.widgets_values) ? n.widgets_values[0] : "";
+                const savedVal = isValidRefAssetValue(rawVal) ? String(rawVal).trim() : "";
+                const savedMode = typeof n.mode === "number" ? n.mode : (savedVal ? 0 : 4);
+                // Ensure empty serialized LoadImage/LoadAudio slots always load closed (Bypassed = 4)
+                if (!savedVal && n.mode === 0) n.mode = 4;
+                _savedRefNodeSnap.set(String(n.id), {savedMode: savedVal ? savedMode : 4, savedVal});
+            }
+        }
+    }
     if (!Array.isArray(graph?.nodes) || !Array.isArray(graph.links)) return;
     for (const n of graph.nodes) {
         if (n.type !== "BunnyCombatDeck" || !Array.isArray(n.widgets_values)) continue;
@@ -4697,9 +5662,19 @@ function repairCombatGraph(graph) {
 
 app.registerExtension({
     name: "BUNNY.Combat.Workstation",
+    async setup() {
+        installPreQueueRefGuard();
+    },
     beforeConfigureGraph: repairCombatGraph,
     async afterConfigureGraph() {
         refreshLanguage();
+        installPreQueueRefGuard();
+        reconcileConfiguredRefNodes(app.graph);
+        setTimeout(() => reconcileConfiguredRefNodes(app.graph), 90);
+        setTimeout(() => {
+            reconcileConfiguredRefNodes(app.graph);
+            _bunnyConfiguringDepth = Math.max(0, _bunnyConfiguringDepth - 1);
+        }, 420);
         // Auto-upgrade legacy single-deck canvas (e.g. restored from browser localStorage) to V2.5 split layout without losing refs/params!
         const g = app.graph;
         if (!g?._nodes) return;

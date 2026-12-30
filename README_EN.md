@@ -8,6 +8,16 @@ BUNNY Combat is a ComfyUI custom-node suite and workflow for MiniMax H3. Build r
 
 **Co-created by [FourBunny / 四只兔子](https://space.bilibili.com/49344623) × [北川疯_BCFeng](https://space.bilibili.com/13295626)**
 
+## V3.5.1 update (2026-12-30)
+
+- **Text-only generation:** empty references no longer block rendering; importing an image enables its reference node automatically, and clearing it bypasses the node.
+- **Single-shot and range rerolls:** explicit ranges generate with fresh seeds. Reassembly uses only a compatible complete history from the same project, preserving unselected shots. Without a compatible baseline, export the selected range only. Render a complete baseline once after upgrading.
+- **Low-VRAM improvements:** automatically enable 8 attention chunks on GPUs with up to 16.5 GiB when MiniMaxLowVRAMAttention is available; release models and caches at sampling, decode, reuse and shot boundaries. AV latents, tail frames and tail audio use independent CPU storage.
+- **Hardware regression:** RTX 4070 Ti 12GB / ComfyUI 0.47.0, 320×320, 39 frames: text-to-video followed by image-reference continuation, single-shot reroll and range reroll all passed. Each final clip has matching 1.625s audio/video duration. Peak sampled VRAM 11.26 GiB, shot-end use 3.32–3.68 GiB; no OOM. This is a minimum-resolution functional test, not a guarantee for long or high-resolution footage.
+- Existing two-pass strategy, public starter recipe, companion Skill, bilingual UI and license are preserved. AV-latent @continue@ requires ComfyUI-H3-Motion-Context.
+
+[Download V3.5.1 source ZIP](https://github.com/aa335615543-ux/BUNNY-Combat/archive/refs/tags/v3.5.1.zip)
+
 ## Two key features
 
 ### LoRA Recipe Library (.bunnylora)
@@ -49,7 +59,7 @@ The packager validates reference indices, deduplicates shared assets by SHA-256,
 ## Quick start
 - **00 Scene Pack:** Import `examples/Starter_Scene.bunnypack.zip` or paste a full script.
 - **01 Assets & Script:** Attach your own reference images/audio to each shot and write a self-contained prompt.
-- **02 Render Settings:** Select resolution/aspect/seed/context/shot range. The distribution template starts at 0.8MP, 16:9 with Low VRAM Mode enabled.
+- **02 Render Settings:** Select resolution/aspect/seed/context/shot range. The distribution template starts at 0.4MP, 16:9 with Low VRAM Mode enabled.
 - **03 LoRA Mixer:** Load or create a recipe and adjust both passes. The provided starter recipe contains only acceleration models, not private production recipes.
 - Queue a short test and inspect outputs in 04/05 before running a long project.
 
@@ -64,7 +74,7 @@ Describe the next shot and its continuation with a self-contained prompt.
 The pack example contains two shots, with an independent starter recipe bound to shot 2, original prompt text and no private assets. Replace its prompts and add your own reference files as required.
 
 ## Notes
-"Unlimited" means iterative shot generation and assembly, not unlimited single-pass model duration or guaranteed execution on every GPU. VRAM, RAM, disk and model limits still apply. Test dialogue endings and joins on short clips. This release contains the V3.3 backend and independent bilingual display layer.
+"Unlimited" means iterative shot generation and assembly, not unlimited single-pass model duration or guaranteed execution on every GPU. VRAM, RAM, disk and model limits still apply. Test dialogue endings and joins on short clips. This release contains the V3.5.1 backend and independent bilingual display layer.
 
 ## License
 
