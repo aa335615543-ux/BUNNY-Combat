@@ -1,6 +1,6 @@
 {
   "id": "eb727731-a3ce-5ac5-9bea-57be85775d53",
-  "revision": 14,
+  "revision": 15,
   "last_node_id": 56,
   "last_link_id": 33,
   "nodes": [
@@ -1293,7 +1293,9 @@
         true,
         "5",
         5.0,
-        ""
+        "",
+        "高质量 High",
+        "basic"
       ],
       "color": "#1A3D2F",
       "bgcolor": "#121714"

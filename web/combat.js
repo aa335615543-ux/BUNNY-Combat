@@ -175,7 +175,7 @@ let _packCacheObj = null;
 
 function parsePackObject(raw, readonly = false) {
     if (!raw) return null;
-    if (typeof raw === "object" && raw?.format === PACK_FORMAT && Array.isArray(raw.segments) && raw.segments.length) return raw;
+    if (typeof raw === "object" && raw?.format === PACK_FORMAT && Array.isArray(raw.segments) && raw.segments.length) return parsePackObject(JSON.stringify(raw), readonly);
     if (typeof raw !== "string") return null;
     const s = raw.trim();
     if (!s.startsWith("{")) return null;
@@ -185,8 +185,17 @@ function parsePackObject(raw, readonly = false) {
     try {
         const obj = JSON.parse(s);
         if (obj?.format === PACK_FORMAT && Array.isArray(obj.segments) && obj.segments.length) {
-            const idx = Math.max(0, Math.min(obj.segments.length - 1, Number(obj.active_index) || 0));
+            const idx = Math.max(0, Math.min(obj.segments.length - 1, Math.trunc(Number(obj.active_index) || 0)));
             obj.active_index = idx;
+            // Old manifests can have missing/duplicate IDs. Keep edits unambiguous.
+            const seen = new Set();
+            for (const [i, s] of obj.segments.entries()) {
+                if (!s || typeof s !== "object" || Array.isArray(s)) return null;
+                let id = String(s.id ?? "") || ("seg_" + (i + 1));
+                while (seen.has(id)) id += "_" + (i + 1);
+                s.id = id;
+                seen.add(id);
+            }
             _packCacheRaw = s;
             _packCacheObj = obj;
             return readonly ? obj : structuredClone(obj);
@@ -342,7 +351,13 @@ function normLoraNameKey(s) {
     return String(s || "").trim().replace(/\.bunnylora$/i, "").replace(/[\s_]+/g, " ").trim().toLowerCase();
 }
 
-function parseFullScriptToPack(rawText, fallbackSec = 5.0, firstPics = [], title = "全片自动分段") {
+function formatLoraHint(name) {
+    if (!name) return "";
+    if (name.includes("@") && !/[\]】]/.test(name)) return " [lora:" + name + "]";
+    return " @lora:" + name.replace(/[\\@]/g, "\\$&") + "@";
+}
+
+function parseFullScriptToPack(rawText, fallbackSec = 5.0, firstPics = [], title = "全片自动分段", summaryOnly = false) {
     const text = String(rawText || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
     if (!text) return null;
     const sep = /(?:^|\n)[ \t]*(?:={3,}[ \t]*([^\n=]*?)[ \t]*={3,}|={3,}|-{3,})[ \t]*(?=\n|$)/g;
@@ -366,24 +381,26 @@ function parseFullScriptToPack(rawText, fallbackSec = 5.0, firstPics = [], title
         if (tail.trim()) blocks.push([header, tail]);
     }
     if (!blocks.length) return null;
-    const loraHeaderRe = /@lora\s*:\s*([^@\r\n]{1,80}?)\s*@|[\[\【]\s*lora\s*[:：]\s*([^\]\】\r\n]{1,80}?)\s*[\]\】]/gi;
+    const loraHeaderRe = /@lora\s*:\s*((?:\\[\\@]|\\(?![\\@])|[^@\\\r\n]){1,80}?)\s*@|[\[【]\s*lora\s*[:：]\s*([^\]】\r\n]{1,80}?)\s*[\]】]/gi;
+    const loraStartRe = new RegExp("^\\s*(?:" + loraHeaderRe.source + ")", "i");
+    const readHint = m => (m[1] ? m[1].replace(/\\([\\@])/g, "$1") : m[2] || "").trim();
     const segments = blocks.map(([header, part], idx) => {
         let sec = null, mode = null, loraTag = null;
         if (header) {
             let cleanHdr = header;
             for (const lm of header.matchAll(loraHeaderRe)) {
-                const lv = (lm[1] || lm[2] || "").trim();
+                const lv = readHint(lm);
                 if (lv) loraTag = lv;
             }
             cleanHdr = cleanHdr.replace(loraHeaderRe, " ");
-            const hm = cleanHdr.match(/&\s*(\d+(?:\.\d+)?)\s*([bB]?)\s*&|(\d+(?:\.\d+)?)\s*(s|sec|秒|b|拍)\b/i);
+            const hm = cleanHdr.match(/&\s*(\d+(?:\.\d+)?)\s*([bB]?)\s*&|(\d+(?:\.\d+)?)\s*(s|sec|秒|b|拍)(?![A-Za-z0-9])/i);
             if (hm) {
                 const val = Number(hm[1] || hm[3]);
                 const unit = (hm[2] || hm[4] || "s").toLowerCase();
                 sec = val * (unit === "b" || unit === "拍" ? 0.5 : 1);
             }
-            if (/@cut@|切镜|\bcut\b/i.test(cleanHdr)) mode = "cut";
-            else if (/@continue@|续接|\bcontinue\b/i.test(cleanHdr)) mode = "continue";
+            if (/@cut@|切镜|(?:^|[^A-Za-z0-9])cut(?![A-Za-z0-9])/i.test(cleanHdr)) mode = "cut";
+            else if (/@continue@|续接|(?:^|[^A-Za-z0-9])continue(?![A-Za-z0-9])/i.test(cleanHdr)) mode = "continue";
         }
         let body = part.trim();
         for (let k = 0; k < 6; k++) {
@@ -401,15 +418,16 @@ function parseFullScriptToPack(rawText, fallbackSec = 5.0, firstPics = [], title
                 mode = (v === "cut" || v === "切镜") ? "cut" : "continue";
                 body = body.slice(mm[0].length).trim();
             }
-            const lm = body.match(/^\s*(?:@lora\s*:\s*([^@\r\n]{1,80}?)\s*@|[\[\【]\s*lora\s*[:：]\s*([^\]\】\r\n]{1,80}?)\s*[\]\】])/i);
+            const lm = body.match(loraStartRe);
             if (lm) {
-                const lv = (lm[1] || lm[2] || "").trim();
+                const lv = readHint(lm);
                 if (lv) loraTag = lv;
                 body = body.slice(lm[0].length).trim();
             }
             if (body === prev) break;
         }
-        const cleanSec = Math.max(0.5, Math.min(15, Number((sec != null ? sec : (Number(fallbackSec) || 5.0)).toFixed(2))));
+        const rawSec = sec ?? (Number(fallbackSec) || 5);
+        const cleanSec = summaryOnly ? rawSec : Math.max(0.5, Math.min(15, Number(rawSec.toFixed(2))));
         const segObj = {
             id: `seg_${idx + 1}_${Date.now().toString(36)}`,
             title: `第 ${idx + 1} 段`,
@@ -441,7 +459,7 @@ function parseScriptSummary(script, defaultSec = 5.0) {
         for (const seg of pack.segments) {
             total += Number(seg.duration) || secKey;
             if (!String(seg.prompt || "").trim()) empty++;
-            pics += Array.isArray(seg.pictures) ? seg.pictures.length : 0;
+            pics += Array.isArray(seg.pictures) ? seg.pictures.filter(Boolean).length : 0;
             if (seg?.recipe && typeof seg.recipe === "object") customLoras++;
         }
         const res = {count: pack.segments.length, seconds: Math.round(total * 24) / 24, isPack: true, empty, pics, customLoras, title: pack.title};
@@ -450,57 +468,14 @@ function parseScriptSummary(script, defaultSec = 5.0) {
         }
         return res;
     }
-    const text = String(script || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-    if (!text.trim()) return {count: 0, seconds: 0};
-    const sep = /(?:^|\n)[ \t]*(?:={3,}[ \t]*([^\n=]*?)[ \t]*={3,}|={3,}|-{3,})[ \t]*(?=\n|$)/g;
-    const matches = [...text.matchAll(sep)];
-    const blocks = [];
-    if (!matches.length) {
-        if (text.includes("===")) {
-            for (const p of text.split("===")) if (p.trim()) blocks.push(["", p]);
-        } else {
-            blocks.push(["", text]);
-        }
-    } else {
-        let pos = 0;
-        let header = "";
-        for (const m of matches) {
-            const chunk = text.slice(pos, m.index);
-            if (chunk.trim()) blocks.push([header, chunk]);
-            header = (m[1] || "").trim();
-            pos = m.index + m[0].length;
-        }
-        const tail = text.slice(pos);
-        if (tail.trim()) blocks.push([header, tail]);
+    const split = parseFullScriptToPack(script, secKey, [], "", true);
+    const segments = split?.segments || [];
+    const totalSec = segments.reduce((sum, seg) => sum + seg.duration, 0);
+    const res = {count: segments.length, seconds: Math.round(totalSec * 24) / 24};
+    if (typeof script === "string") {
+        _sumCacheScript = rawStr; _sumCacheSec = secKey; _sumCacheVal = res;
     }
-    let totalSec = 0;
-    for (const [header, part] of blocks) {
-        let sec = null;
-        if (header) {
-            const hm = header.match(/&\s*(\d+(?:\.\d+)?)\s*([bB]?)\s*&|(\d+(?:\.\d+)?)\s*(s|sec|秒|b|拍)\b/i);
-            if (hm) {
-                const val = Number(hm[1] || hm[3]);
-                const unit = (hm[2] || hm[4] || "s").toLowerCase();
-                sec = val * (unit === "b" || unit === "拍" ? 0.5 : 1);
-            }
-        }
-        const body = part.trim();
-        if (sec == null) {
-            const m1 = body.match(/^&\s*(\d+(?:\.\d+)?)\s*([bB]?)\s*&/);
-            const m2 = body.match(/^[\[\【]\s*(\d+(?:\.\d+)?)\s*(s|sec|秒|b|拍)?\s*[\]\】]/i);
-            if (m1) sec = Number(m1[1]) * (m1[2] ? 0.5 : 1);
-            else if (m2) {
-                const u = (m2[2] || "s").toLowerCase();
-                sec = Number(m2[1]) * (u === "b" || u === "拍" ? 0.5 : 1);
-            }
-        }
-        totalSec += sec != null ? sec : (Number(defaultSec) || 5.0);
-    }
-        const res = {count: blocks.length, seconds: Math.round(totalSec * 24) / 24};
-        if (typeof script === "string") {
-            _sumCacheScript = rawStr; _sumCacheSec = secKey; _sumCacheVal = res;
-        }
-        return res;
+    return res;
 }
 
 const TAIL_PLACEHOLDER_SET = new Set(["@prev_tail", "@tail", "<prev_tail>", "prev_tail"]);
@@ -1382,6 +1357,10 @@ appleCSS.textContent = `
 .ap-triple-grid { flex: 1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 13px; align-content: start; }
 .ap-triple-cell { background: var(--ap-card); border: 1px solid var(--ap-stroke); border-radius: 13px; padding: 11px; display: flex; flex-direction: column; gap: 9px; }
 .ap-triple-cell video { width: 100%; aspect-ratio: 16 / 9; background: #000; object-fit: contain; border-radius: 9px; }
+.ap-compare-pane { min-width: 0; }
+.ap-compare-pane.active { border-color: var(--ap-accent); }
+.ap-compare-pane.active .ap-kicker { color: var(--ap-text); }
+.ap-compare-empty { display: grid; place-items: center; aspect-ratio: 16 / 9; border-radius: 9px; background: var(--ap-stage); }
 .ap-vlink { color: var(--ap-accent-text); text-decoration: none; font-size: 13.5px; font-weight: 650; display: inline-flex; align-items: center; gap: 5px; }
 .ap-vlink:hover { text-decoration: underline; }
 .ap-vlink:not([href]) { opacity: 0.35; pointer-events: none; }
@@ -1947,6 +1926,28 @@ dialog.ap-lightbox::backdrop { background: rgba(0, 0, 0, 0.72); backdrop-filter:
 .ap-lb-close { width: 32px; height: 32px; border-radius: 50%; border: 0; background: var(--ap-well); color: var(--ap-text); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
 .ap-lb-close:hover { background: var(--ap-hover); }
 .ap-lb-img { max-width: 88vw; max-height: 82dvh; object-fit: contain; display: block; background: var(--ap-stage); }
+
+/* V3.5.3: wrapping rows rather than overlapping controls on compact/zoomed nodes. */
+.ap-shell > * { flex-shrink: 0; min-width: 0; }
+.ap-shell > .ap-seg-list { flex: 1 0 170px; }
+.ap-shell > .ap-card.ap-fill { flex: 1 0 520px; }
+.ap-stage-body > .ap-card.ap-fill { min-height: 240px; }
+.ap-shell .ap-row.ap-nowrap { flex-wrap: wrap; }
+.ap-shell .ap-row.ap-nowrap > button { flex-shrink: 0; }
+.ap-banner, .ap-card-head { flex-wrap: wrap; min-width: 0; }
+.ap-pack-nav { flex-wrap: wrap; max-width: 100%; }
+.ap-pack-nav button.ap-nav-reroll { width: auto !important; min-width: 76px; padding: 0 10px !important; border-radius: 9px !important; white-space: nowrap; }
+.ap-dock-group { max-width: 100%; min-width: 0; }
+.ap-shell .ap-mini-seg { flex-wrap: wrap; max-width: 100%; }
+.ap-seg-item { flex: none; flex-wrap: wrap; min-width: 0; }
+.ap-seg-item .ap-seg-meta { flex: 1 1 170px; }
+.ap-seg-item button { flex: none; white-space: nowrap; }
+.ap-seg-thumbs { flex-wrap: wrap; max-width: 100%; }
+.ap-range-explain { flex-basis: 100%; }
+.ap-shared-ref-row { flex-wrap: wrap; }
+.ap-shared-ref-row button { white-space: nowrap; }
+.ap-shell .ap-audio-row { grid-template-columns: repeat(auto-fit,minmax(165px,1fr)); }
+.ap-shell select.ap-grow { min-width: 130px; max-width: 100%; }
 `;
 
 // ============================================================================
@@ -2063,7 +2064,7 @@ const fileAccept = ".bunnylora,.json";
 const sameRecipe = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 function cleanRecipe(x) {
-    if (x?.format !== "BUNNY.LoRA/1" || typeof x.name !== "string" || !x.name.trim() || x.name.length > 80 || !Array.isArray(x.rows) || x.rows.length > 64) {
+    if (x?.format !== "BUNNY.LoRA/1" || typeof x.name !== "string" || !x.name.trim() || x.name.length > 80 || !Array.isArray(x.rows) || x.rows.length < 1 || x.rows.length > 64) {
         throw Error("请选择 BUNNY LoRA 配方 JSON");
     }
     const rows = x.rows.map(r => {
@@ -2087,6 +2088,7 @@ async function importOne(f) {
 }
 
 function exportOne(d) {
+    d = cleanRecipe(d);
     download(new Blob([JSON.stringify(d)], {type: "application/octet-stream"}), "BUNNY_" + filename(d.name) + ".bunnylora");
 }
 
@@ -2447,43 +2449,29 @@ function editor(d, options, apply, book, changed, initial) {
 function findNodeByType(graph, typeName) {
     if (!graph?._nodes) return null;
     const list = graph._nodes.filter(n => n?.type === typeName);
-    return list.length === 1 ? list[0] : (list[0] || null);
+    return list.length === 1 ? list[0] : null;
 }
 
 function findMonitorNode(fromNode) {
     const g = fromNode?.graph;
     if (!g) return null;
-    const outLinks = fromNode.outputs?.[0]?.links;
-    if (Array.isArray(outLinks)) {
-        for (const lid of outLinks) {
-            const target = g.getNodeById?.(g.links?.[lid]?.target_id);
-            if (target?.type === "BunnyCombatH3") return target;
-            if (target?.type === "BunnyCombatDeck") {
-                const deeper = findMonitorNode(target);
-                if (deeper) return deeper;
-            }
-        }
-    }
-    return findNodeByType(g, "BunnyCombatH3");
+    if (fromNode.type === "BunnyCombatH3") return fromNode;
+    const deck = findDeckNode(fromNode);
+    const matches = (g._nodes || []).filter(n => n.type === "BunnyCombatH3" && deck && getRefSourceNode(n, "plan") === deck);
+    return matches.length === 1 ? matches[0] : findNodeByType(g, "BunnyCombatH3");
 }
 
-function findDeckNode(fromNode, seen = new Set()) {
+function findDeckNode(fromNode) {
     const g = fromNode?.graph;
-    if (!g || !fromNode || seen.has(fromNode.id)) return null;
-    seen.add(fromNode.id);
+    if (!g) return null;
     if (fromNode.type === "BunnyCombatDeck") return fromNode;
-    const outLinks = fromNode.outputs?.[0]?.links;
-    if (Array.isArray(outLinks)) {
-        for (const lid of outLinks) {
-            const target = g.getNodeById?.(g.links?.[lid]?.target_id);
-            if (target?.type === "BunnyCombatDeck") return target;
-            if (target?.type === "BunnyCombatScript") {
-                const deeper = findDeckNode(target, seen);
-                if (deeper) return deeper;
-            }
-        }
-    }
-    return findNodeByType(g, "BunnyCombatDeck");
+    const matches = (g._nodes || []).filter(n => {
+        if (n.type !== "BunnyCombatDeck") return false;
+        if (fromNode.type === "BunnyCombatLoRA") return getRefSourceNode(n, "recipe_in") === fromNode;
+        const script = getRefSourceNode(n, "script_in") || getRefSourceNode(n, "script");
+        return script === fromNode || getRefSourceNode(script, "pack_in") === fromNode;
+    });
+    return matches.length === 1 ? matches[0] : findNodeByType(g, "BunnyCombatDeck");
 }
 
 let _sharedEngineCaps = null;
@@ -2510,7 +2498,6 @@ function parseShotRangePreview(spec, total) {
     if (!m) return {valid: false, isAll: false, start: 1, end: safeTotal};
     const start = Number(m[1]);
     let end = m[3] ? Number(m[3]) : (m[2] ? safeTotal : start);
-    if (end === 0) end = safeTotal;
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end > safeTotal) {
         return {valid: false, isAll: false, start, end};
     }
@@ -2520,7 +2507,7 @@ function parseShotRangePreview(spec, total) {
 async function exportWorkflowShareArchive(fromNode) {
     const deckNode = fromNode?.type === "BunnyCombatDeck" ? fromNode : findDeckNode(fromNode);
     if (!deckNode) throw new Error("未找到 02 · 画面规格节点");
-    const linkedLora = getLinkedInputNode(deckNode, "recipe_in") || getLinkedInputNode(deckNode, "recipe");
+    const linkedLora = getRefSourceNode(deckNode, "recipe_in") || getRefSourceNode(deckNode, "recipe");
     const loraNode = (linkedLora?.type === "BunnyCombatLoRA" ? linkedLora : null) || findNodeByType(deckNode.graph, "BunnyCombatLoRA");
     const rawRecipe = loraNode?.widgets?.find(w => w.name === "recipe")?.value ?? deckNode.widgets?.find(w => w.name === "recipe")?.value ?? "";
     const recipe = cleanRecipe(JSON.parse(String(rawRecipe).replace(/^\uFEFF/, "")));
@@ -2540,13 +2527,29 @@ function getLinkedInputNode(node, inputName) {
     return (link ? node.graph.getNodeById?.(link.origin_id) : null) || node.getInputNode?.(idx) || null;
 }
 
+function constantNodeName(n) {
+    return String(n?.widgets?.[0]?.value ?? n?.widgets_values?.[0] ??
+        n?.widgets_values_named?.Constant ?? n?.properties?.previousName ?? "");
+}
+
+function pairedSetNode(get, nodes) {
+    const key = constantNodeName(get);
+    if (!key) return null;
+    const pairs = nodes.filter(n => n?.type === "SetNode" && constantNodeName(n) === key);
+    return pairs.length === 1 ? pairs[0] : null;
+}
+
 function getRefSourceNode(monitorNode, slotKey) {
     let cur = getLinkedInputNode(monitorNode, slotKey);
     const seen = new Set();
-    while (cur && (cur.type === "Reroute" || cur.type === "Reroute (rgthree)") && !seen.has(cur.id)) {
+    while (cur && ["Reroute", "Reroute (rgthree)", "GetNode", "SetNode"].includes(cur.type)) {
+        if (seen.has(cur.id)) return null;
         seen.add(cur.id);
-        const inName = cur.inputs?.[0]?.name;
-        cur = inName ? getLinkedInputNode(cur, inName) : (cur.getInputNode?.(0) || null);
+        if (cur.type === "GetNode") {
+            cur = pairedSetNode(cur, monitorNode.graph?._nodes || []);
+        } else {
+            cur = getLinkedInputNode(cur, cur.inputs?.[0]?.name) || cur.getInputNode?.(0) || null;
+        }
     }
     return cur;
 }
@@ -2570,6 +2573,34 @@ const MANAGED_REF_SLOTS = [
 function isValidRefAssetValue(val) {
     const s = String(val ?? "").trim();
     return s !== "" && s !== "null" && s !== "undefined";
+}
+
+// The extension is registered globally. Never alter an unrelated loader on graph import.
+function managedRefIdsBeforeConfigure(graph) {
+    const ids = new Set();
+    if (!Array.isArray(graph?.nodes)) return ids;
+    const nodes = new Map(graph.nodes.map(n => [String(n?.id), n]));
+    const links = new Map();
+    for (const link of Object.values(graph.links || {})) {
+        const [key, origin] = Array.isArray(link) ? link : [link?.id, link?.origin_id];
+        if (key != null && origin != null) links.set(String(key), String(origin));
+    }
+    for (const monitor of graph.nodes) {
+        if (monitor?.type !== "BunnyCombatH3" || !Array.isArray(monitor.inputs)) continue;
+        for (const spec of MANAGED_REF_SLOTS) {
+            let link = monitor.inputs.find(i => i?.name === spec.key)?.link;
+            const seen = new Set();
+            while (link != null && !seen.has(String(link))) {
+                seen.add(String(link));
+                let src = nodes.get(links.get(String(link)));
+                if (src?.type === "GetNode") src = pairedSetNode(src, graph.nodes);
+                if (src?.type === spec.nodeType) ids.add(String(src.id));
+                if (!src || !["Reroute","Reroute (rgthree)","SetNode"].includes(src.type)) break;
+                link = src.inputs?.[0]?.link;
+            }
+        }
+    }
+    return ids;
 }
 
 function iterManagedRefSlots(graph) {
@@ -2796,7 +2827,8 @@ function findPackNode(fromNode) {
     const g = fromNode?.graph;
     if (!g) return null;
     if (fromNode?.type === "BunnyCombatPack") return fromNode;
-    const direct = getLinkedInputNode(fromNode, "pack_in");
+    const script = findScriptNode(fromNode);
+    const direct = getRefSourceNode(script || fromNode, "pack_in");
     if (direct?.type === "BunnyCombatPack") return direct;
     return findNodeByType(g, "BunnyCombatPack");
 }
@@ -2805,7 +2837,11 @@ function findScriptNode(fromNode) {
     const g = fromNode?.graph;
     if (!g) return null;
     if (fromNode?.type === "BunnyCombatScript") return fromNode;
-    const direct = getLinkedInputNode(fromNode, "script_in");
+    if (fromNode.type === "BunnyCombatPack") {
+        const matches = (g._nodes || []).filter(n => n.type === "BunnyCombatScript" && getRefSourceNode(n, "pack_in") === fromNode);
+        if (matches.length === 1) return matches[0];
+    }
+    const direct = getRefSourceNode(findDeckNode(fromNode), "script_in");
     if (direct?.type === "BunnyCombatScript") return direct;
     return findNodeByType(g, "BunnyCombatScript");
 }
@@ -2815,7 +2851,7 @@ function findLoraNode(fromNode) {
     if (!g) return null;
     if (fromNode?.type === "BunnyCombatLoRA") return fromNode;
     const deck = fromNode?.type === "BunnyCombatDeck" ? fromNode : findDeckNode(fromNode);
-    const linked = getLinkedInputNode(deck, "recipe_in");
+    const linked = getRefSourceNode(deck, "recipe_in");
     if (linked?.type === "BunnyCombatLoRA") return linked;
     return findNodeByType(g, "BunnyCombatLoRA");
 }
@@ -2825,8 +2861,78 @@ function readPackFromNode(packNode) {
     return parsePackObject(w?.value);
 }
 
+function trimRefSlots(slots) {
+    const next = Array.from(slots || [], v => v || "");
+    while (next.length && !next.at(-1)) next.pop();
+    return next;
+}
+
+function refTags(seg, kind) {
+    const re = kind === "pictures" ? /<Picture\s+(\d+)>/gi : /<Audio\s+(\d+)>/gi;
+    return new Set([...String(seg.prompt || "").matchAll(re)].map(m => Number(m[1])));
+}
+
+function usesPreviousTail(seg) {
+    const tags = refTags(seg, "pictures");
+    return (seg.pictures || []).some((v, i) => isTailPlaceholder(v) && (!tags.size || tags.has(i + 1)));
+}
+
+// Assign slots before upload. A late response only owns the slots it reserved,
+// never the surrounding segment, prompt, selection or other shots in the pack.
+const packEdits = new WeakMap();
+function packEditState(node) {
+    if (!packEdits.has(node)) packEdits.set(node, {uploads: new Map(), importToken: null});
+    return packEdits.get(node);
+}
+
+function slotKeyFor(seg, kind, index) {
+    return JSON.stringify([seg.id, kind, index]);
+}
+
+function cancelSlotUploads(pNode, seg, kind, index = null) {
+    const map = packEditState(pNode).uploads;
+    const limit = kind === "pictures" ? 9 : 3;
+    for (let i = 0; i < limit; i++) if (index == null || index === i) map.delete(slotKeyFor(seg, kind, i));
+}
+
+async function uploadSegmentMedia(pNode, seg, kind, files, progress, label, slot = null) {
+    const state = packEditState(pNode);
+    const limit = kind === "pictures" ? 9 : 3;
+    const slots = seg[kind] || [];
+    const available = Array.from({length:limit}, (_,i)=>i).filter(i =>
+        slot == null ? !slots[i] && !state.uploads.has(slotKeyFor(seg, kind, i)) : slot === i);
+    if (!available.length || files.length > available.length) throw Error("剩余素材槽位不足，请减少文件数或替换现有素材");
+    const pending = available.slice(0, files.length).map(i => {
+        const request = {i, key:slotKeyFor(seg, kind, i), prior:slots[i] || ""};
+        state.uploads.set(request.key, request);
+        return request;
+    });
+    try {
+        const paths = await uploadAssetsBatch(files, progress, label);
+        const live = readPackFromNode(pNode);
+        const target = live?.segments.find(s => s.id === seg.id);
+        if (packEdits.get(pNode) !== state || !target) return false;
+        const next = [...(target[kind] || [])];
+        let changed = false;
+        pending.forEach((request, j) => {
+            const {key,i,prior} = request;
+            if (state.uploads.get(key) !== request || (next[i] || "") !== prior || !paths[j]) return;
+            next[i] = paths[j];
+            changed = true;
+        });
+        if (changed) {
+            target[kind] = trimRefSlots(next);
+            writePackToNode(pNode, live);
+        }
+        return changed;
+    } finally {
+        for (const r of pending) if (state.uploads.get(r.key) === r) state.uploads.delete(r.key);
+    }
+}
+
 function writePackToNode(packNode, packObj, animDir = 0) {
     if (!packNode) return;
+    if (!packObj) packEdits.delete(packNode);
     const w = packNode.widgets?.find(x => x.name === "pack_data");
     if (!w) return;
     const nextVal = packObj && Array.isArray(packObj.segments) && packObj.segments.length
@@ -2847,51 +2953,48 @@ function writePackToNode(packNode, packObj, animDir = 0) {
     findDeckNode(sc || packNode)?.bcSyncUI?.();
 }
 
-async function rerollSingleSegment(fromNode, segIdxZeroBased) {
+let rangeQueueBusy = false;
+function extendContinuousRangePreview(pack, end) {
+    if (!pack?.segments) return end;
+    while (end < pack.segments.length) {
+        const next = pack.segments[end];
+        if (next.mode === "cut" && !usesPreviousTail(next)) break;
+        end++;
+    }
+    return end;
+}
+
+async function queueRange(fromNode, spec, keepRange = false) {
+    if (rangeQueueBusy) throw new Error("已有重抽任务正在提交");
     const packNode = findPackNode(fromNode);
     const scNode = findScriptNode(packNode || fromNode);
     const deckNode = findDeckNode(scNode || packNode || fromNode);
-    if (!deckNode) throw new Error("未找到 02 · 画面规格节点");
-    const segNo = Math.max(1, Number(segIdxZeroBased) + 1);
-    const newSeed = randomSeed48();
+    const rangeW = deckNode?.widgets?.find(w => w.name === "shot_range");
+    if (!rangeW) throw new Error("未找到 02 · 画面规格节点");
     const pack = packNode ? readPackFromNode(packNode) : null;
-    if (pack && pack.segments[segNo - 1]) {
-        pack.segments[segNo - 1].seed = newSeed;
-        pack.active_index = segNo - 1;
-        writePackToNode(packNode, pack);
-    }
-    const rangeW = deckNode.widgets?.find(w => w.name === "shot_range");
-    let rerollToken = 0;
-    if (rangeW) {
-        if (rangeW._bunnyRerollRestore === undefined) {
-            rangeW._bunnyRerollRestore = String(rangeW.value ?? "").trim();
-        }
-        clearTimeout(rangeW._bunnyRerollTimer);
-        rerollToken = (rangeW._bunnyRerollToken || 0) + 1;
-        rangeW._bunnyRerollToken = rerollToken;
-        setWidgetValue(deckNode, rangeW, String(segNo));
-        deckNode.bcSyncUI?.();
-    }
+    const total = pack?.segments?.length || parseScriptSummary(scNode?.widgets?.find(w => w.name === "script")?.value || "", 5).count || 1;
+    const preview = parseShotRangePreview(spec, total);
+    if (!String(spec).trim() || !preview.valid) throw new Error("请填写有效重抽范围，例如 2-4");
+    const actualEnd = extendContinuousRangePreview(pack, preview.end);
+    if (typeof app?.queuePrompt !== "function") throw new Error("当前前端不支持自动入队，请点击顶栏运行");
+    const prior = String(rangeW.value ?? "");
+    const wanted = preview.start === preview.end ? String(preview.start) : `${preview.start}-${preview.end}`;
+    rangeQueueBusy = true;
     try {
-        if (typeof app?.queuePrompt !== "function") {
-            throw new Error("当前前端不支持自动入队，请点击顶栏运行");
-        }
-        await app.queuePrompt(0, 1);
+        setWidgetValue(deckNode, rangeW, wanted);
+        deckNode.bcSyncUI?.();
+        if ((await app.queuePrompt(0, 1)) === false) throw new Error("队列未接受任务");
+        return {segNo: preview.start, start: preview.start, end: actualEnd};
     } finally {
-        // Delay 400ms before restoring original shot_range so even rapid consecutive rerolls never leave shot_range stuck
-        if (rangeW) {
-            rangeW._bunnyRerollTimer = setTimeout(() => {
-                if (rangeW._bunnyRerollToken !== rerollToken) return;
-                const restoreVal = rangeW._bunnyRerollRestore ?? "";
-                delete rangeW._bunnyRerollRestore;
-                if (String(rangeW.value ?? "").trim() === String(segNo)) {
-                    setWidgetValue(deckNode, rangeW, restoreVal);
-                    deckNode.bcSyncUI?.();
-                }
-            }, 400);
+        if (!keepRange && String(rangeW.value ?? "") === wanted) {
+            setWidgetValue(deckNode, rangeW, prior);
+            deckNode.bcSyncUI?.();
         }
+        rangeQueueBusy = false;
     }
-    return {segNo, newSeed};
+}
+async function rerollSingleSegment(fromNode, segIdxZeroBased) {
+    return queueRange(fromNode, String(Math.max(1, Number(segIdxZeroBased) + 1)));
 }
 
 function mountStudioDOM(node, name, type, wrap, defaultW, widgetH, minH = 560) {
@@ -3054,7 +3157,7 @@ function setupPackDeck(node) {
             try {
                 flashNote("正在打包工作流与配方…");
                 const zName = await exportWorkflowShareArchive(node);
-                flashNote("✓ 已导出分发包 " + zName);
+                flashNote("已导出（不含素材，请见包内清单） " + zName);
             } catch (e) {
                 flashNote("导出失败: " + (e.message || e), true);
             }
@@ -3096,6 +3199,8 @@ function setupPackDeck(node) {
         statusNote.hidden = false;
         if (!err) noteTimer = setTimeout(() => { statusNote.hidden = true; }, 3400);
     }
+
+    node.bcSeedNotice = flashNote;
 
     // Unified Full-Script Paste & Bundle Drop Drawer
     const pasteCard = el("div", wrap, "ap-card");
@@ -3145,7 +3250,17 @@ function setupPackDeck(node) {
     topRangeInput.oninput = () => onRangeInputEdit(topRangeInput);
     topRangeInput.onchange = () => onRangeInputEdit(topRangeInput);
 
-    const segList = el("div", wrap, "ap-seg-list");
+    const rangeRunBtn = btn(topRangeGroup, "重抽所选范围", async () => {
+        rangeRunBtn.disabled = true;
+        try {
+            const spec = String(deckField(getDeck(), "shot_range")?.value || "").trim();
+            const result = await queueRange(node, spec, true);
+            flashNote(`已提交第 ${result.start}–${result.end} 段重抽（含后续依赖续接段）`);
+        } catch (e) { flashNote("重抽提交失败: " + e.message, true); }
+        finally { syncDockAndRangeUI(); }
+    }, "ap-primary");
+    const rangeExplain = el("div", sumBar, "ap-note ap-range-explain");
+        const segList = el("div", wrap, "ap-seg-list");
 
     // Plan B Always-Visible Single-Row Slim Engine Dock (Migrated from 02 Advanced Drawer)
     const dockBar = el("div", wrap, "ap-pack-dock ap-num");
@@ -3180,12 +3295,7 @@ function setupPackDeck(node) {
     const dockLockBtn = btn(dockLeft, "", () => {
         const deck = getDeck();
         if (!deck || deck.bcLastSeed == null) return;
-        const targetSeed = Number(deck.bcLastSeed);
-        setWidgetValue(deck, deckField(deck, "seed"), targetSeed);
-        setWidgetValue(deck, deckField(deck, "seed_mode"), SEED_FIXED);
-        deck.bcSyncUI?.();
-        syncDockAndRangeUI();
-        flashNote(`🔒 已将种子固定为上次运行的 ${targetSeed}`);
+        if (lockLastRunSeed(deck)) syncDockAndRangeUI();
     }, "ap-chip-sw");
     const dockLockTxt = el("span", dockLockBtn, "", "🔒 锁上次种子");
 
@@ -3266,9 +3376,12 @@ function setupPackDeck(node) {
                 ? `范围「${rangeVal}」超出当前总段数（共 ${total} 段），请改为 1–${total} 或留空跑全片`
                 : "支持手输单段如 2，或区间如 2-3，留空跑全片";
 
+            const actualEnd = preview.valid ? extendContinuousRangePreview(pack, preview.end) : preview.end;
+            rangeRunBtn.disabled = !hasDeck || !rangeVal || !preview.valid || rangeQueueBusy;
+            rangeExplain.textContent = !rangeVal ? "全片运行 · 留空运行全部；重抽请输入范围" : !preview.valid ? "范围无效" : actualEnd > preview.end ? `实际重抽 ${preview.start}–${actualEnd} 段（包含后续续接，直至独立切镜）` : `实际重抽 ${preview.start}–${preview.end} 段`;
             for (const item of renderedCards) {
                 const segNo = item.idx + 1;
-                const inRun = !preview.valid || (segNo >= preview.start && segNo <= preview.end);
+                const inRun = !preview.valid || (segNo >= preview.start && segNo <= actualEnd);
                 item.card.classList.toggle("dimmed", !inRun);
                 item.skipTag.hidden = inRun;
             }
@@ -3282,23 +3395,23 @@ function setupPackDeck(node) {
             b.classList.toggle("active", k === ctxVal);
         }
 
+        const lastSolFallback = solOn ? solFallbackText(deck?.bcRuntimeEngine) : "";
         dockSolBtn.disabled = !hasDeck;
-        dockSolBtn.classList.toggle("on", solOn && (!caps || caps.sol));
-        dockSolBtn.classList.toggle("warn", solOn && !!caps && !caps.sol);
-        dockSolTxt.textContent = !caps ? "SOL 加速" : caps.sol ? "SOL 加速" : (solOn ? "SOL 未装" : "SOL 加速");
-        dockSolBtn.title = caps
+        dockSolBtn.classList.toggle("on", solOn && !lastSolFallback && (!caps || caps.sol));
+        dockSolBtn.classList.toggle("warn", solOn && (!!lastSolFallback || (!!caps && !caps.sol)));
+        dockSolTxt.textContent = lastSolFallback ? "SOL 已回退" : !caps ? "SOL 加速" : caps.sol ? "SOL 加速" : (solOn ? "SOL 未装" : "SOL 加速");
+        dockSolBtn.title = lastSolFallback || (caps
             ? (caps.sol
-                ? `comfy-kitchen ${caps.kitchen} · CUDA 已就绪（点击开关稀疏注意力无损提速）`
-                : `comfy-kitchen ${caps.kitchen} · 当前环境未检测到 SOL CUDA 后端，运行时将自动回退标准注意力`)
-            : "SOL 稀疏注意力硬件加速开关";
+                ? `comfy-kitchen ${caps.kitchen} · 原生 SOL CUDA 已就绪（实际稀疏/密集路径见终端日志）`
+                : `comfy-kitchen ${caps.kitchen} · 当前环境未检测到兼容的原生 SOL CUDA 后端，运行时将自动回退标准注意力`)
+            : "SOL 稀疏注意力硬件加速开关");
 
         dockLowBtn.disabled = !hasDeck;
         dockLowBtn.classList.toggle("on", lowOn);
 
         if (hasDeck && lastSeed != null) {
             dockLockBtn.disabled = false;
-            const lastNum = Number(lastSeed);
-            const curFixed = deckField(deck, "seed_mode")?.value === SEED_FIXED && Number(deckField(deck, "seed")?.value) === lastNum;
+            const curFixed = isLastRunSeedLocked(deck, pack);
             dockLockBtn.classList.toggle("on", curFixed);
             dockLockTxt.textContent = `🔒 ${curFixed ? "已锁" : "锁上次"} ${String(lastSeed).slice(-6)}`;
             dockLockBtn.title = `点击将 02 画面规格台锁定为上次运行种子：${lastSeed}`;
@@ -3318,31 +3431,91 @@ function setupPackDeck(node) {
             for (let i = 1; i <= 9; i++) {
                 const src = getRefSourceNode(monitor, "picture_" + i);
                 const val = src?.widgets?.find(w => w.name === "image")?.value || "";
-                if (val && src?.mode === 0) pics.push(val);
+                pics.push(isValidRefAssetValue(val) && src?.mode === 0 ? val : "");
             }
         }
-        return pics;
+        return trimRefSlots(pics);
+    }
+
+    function collectInitAudios() {
+        const monitor = findMonitorNode(findScriptNode(node) || node);
+        const audios = [];
+        if (monitor) for (let i = 1; i <= 3; i++) {
+            const src = getRefSourceNode(monitor, "voice_" + i);
+            const val = src?.widgets?.find(w => w.name === "audio")?.value || "";
+            audios.push(isValidRefAssetValue(val) && src?.mode === 0 ? val : "");
+        }
+        return trimRefSlots(audios);
     }
 
     async function resolvePackLoraHints(packObj) {
-        const pending = (packObj?.segments || []).filter(s => !s.recipe && s.lora_hint);
-        if (!pending.length) return {matched: 0, missed: []};
+        const pending = packObj.segments.filter(s => !s.recipe && s.lora_hint);
+        const editState = packEditState(node);
         let items = [];
-        try { items = (await loadShelf()).items || []; } catch { return {matched: 0, missed: pending.map(s => s.lora_hint)}; }
+        try { items = (await loadShelf()).items || []; } catch {
+            if (packEdits.get(node) === editState) flashNote("无法读取配方书架，请检查分段配方", true);
+            return;
+        }
+        const live = readPackFromNode(node);
+        if (!live || packEdits.get(node) !== editState) return;
         let matched = 0;
-        const missed = [];
-        for (const s of pending) {
-            const key = normLoraNameKey(s.lora_hint);
-            const hit = items.find(it => normLoraNameKey(it?.recipe?.name) === key);
-            if (hit?.recipe) {
-                s.recipe = structuredClone(hit.recipe);
+        const missed = [], ambiguous = [];
+        for (const expected of pending) {
+            const s = live.segments.find(v => v.id === expected.id);
+            if (!s || s.recipe || s.lora_hint !== expected.lora_hint) continue;
+            const wanted = String(s.lora_hint).trim().toLowerCase();
+            const exact = items.filter(it => it.recipe?.name?.trim().toLowerCase() === wanted);
+            const hits = exact.length ? exact : items.filter(it => normLoraNameKey(it.recipe?.name) === normLoraNameKey(wanted));
+            if (hits.length === 1 && hits[0].recipe) {
+                s.recipe = structuredClone(hits[0].recipe);
                 delete s.lora_hint;
                 matched++;
-            } else {
-                missed.push(s.lora_hint);
-            }
+            } else if (hits.length > 1) {
+                ambiguous.push(hits.map(it => it.recipe.name).join(" / "));
+            } else missed.push(s.lora_hint);
         }
-        return {matched, missed};
+        if (matched) writePackToNode(node, live);
+        if (ambiguous.length) flashNote("配方名匹配多项，请在 03 明确选择：" + ambiguous.join("、"), true);
+        else if (missed.length) flashNote("未找到分段配方，请在 03 核对：" + missed.join("、"), true);
+        else if (matched) flashNote("已匹配专属 LoRA：" + matched);
+    }
+
+    // Match unchanged shots first. In a same-length edited gap, reuse the old
+    // shot at that position only if neither end was claimed by another shot.
+    function reuseShotMetadata(pack, existing) {
+        const old = existing.segments;
+        const matched = new Map(), taken = new Set();
+        const text = s => String(s.prompt || "").trim().replace(/\r\n/g, "\n");
+        const key = s => JSON.stringify([text(s), Number(s.duration), s.mode, s.recipe?.name || s.lora_hint || ""]);
+        for (const identity of [key, text]) {
+            const buckets = new Map();
+            old.forEach((s, i) => {
+                if (taken.has(i)) return;
+                const k = identity(s);
+                if (!buckets.has(k)) buckets.set(k, []);
+                buckets.get(k).push(i);
+            });
+            pack.segments.forEach((s, i) => {
+                if (matched.has(i)) return;
+                const j = buckets.get(identity(s))?.shift();
+                if (j != null) { matched.set(i,j); taken.add(j); }
+            });
+        }
+        const selection = old[existing.active_index || 0]?.id;
+        pack.segments.forEach((s, i) => {
+            const j = matched.get(i) ?? (pack.segments.length === old.length && !taken.has(i) ? i : null);
+            const prior = j == null ? null : old[j];
+            if (!prior) return;
+            s.id = prior.id;
+            if (s.id === selection) pack.active_index = i;
+            if (prior.title && prior.title !== "第 " + (j + 1) + " 段") s.title = prior.title;
+            for (const kind of ["pictures","audios"]) if (Array.isArray(prior[kind])) s[kind] = [...prior[kind]];
+            if (prior.seed != null) s.seed = prior.seed;
+            if (s.lora_hint && prior.recipe && prior.recipe.name?.trim().toLowerCase() === s.lora_hint.trim().toLowerCase()) {
+                s.recipe = structuredClone(prior.recipe);
+                delete s.lora_hint;
+            }
+        });
     }
 
     function runFullScriptSplit(customText) {
@@ -3357,38 +3530,21 @@ function setupPackDeck(node) {
             : (existing?.segments?.[0]?.pictures?.length ? existing.segments[0].pictures : collectInitFirstPics());
         const pack = parseFullScriptToPack(raw, defSec, firstPics, existing?.title || "全片自动分段");
         if (!pack) { flashNote("请先粘贴分镜提示词文本", true); return; }
-        // Preserve existing per-segment custom pictures, audios & matching custom LoRA recipes when re-splitting!
-        if (existing?.segments?.length) {
-            pack.segments.forEach((s, i) => {
-                const prevSeg = existing.segments[i];
-                if (!prevSeg) return;
-                if (Array.isArray(prevSeg.pictures) && prevSeg.pictures.length) s.pictures = [...prevSeg.pictures];
-                if (Array.isArray(prevSeg.audios) && prevSeg.audios.length) s.audios = [...prevSeg.audios];
-                if (prevSeg.seed != null) s.seed = prevSeg.seed;
-                if (s.lora_hint && prevSeg.recipe && normLoraNameKey(prevSeg.recipe.name) === normLoraNameKey(s.lora_hint)) {
-                    s.recipe = structuredClone(prevSeg.recipe);
-                    delete s.lora_hint;
-                }
-            });
+        const sharedAudio = existing?.segments?.[existing.active_index || 0]?.audios || collectInitAudios();
+        for (const seg of pack.segments) seg.audios = [...sharedAudio];
+        if (existing) reuseShotMetadata(pack, existing);
+        if (usesPreviousTail(pack.segments[0])) {
+            flashNote("首段不能引用上一段尾帧，请先替换该素材", true);
+            return;
         }
         pasteOpen = false;
         lastPackSig = "";
+        packEdits.delete(node);
         sanitizeShotRangeForTotal(pack.segments.length);
         writePackToNode(node, pack, 1);
         const hasHints = pack.segments.some(s => !s.recipe && s.lora_hint);
-        if (hasHints) {
-            resolvePackLoraHints(pack).then(({matched, missed}) => {
-                lastPackSig = "";
-                writePackToNode(node, pack);
-                if (missed.length) {
-                    flashNote(`已拆 ${pack.segments.length} 段（匹配 ${matched} 段专属 LoRA；未找到「${missed[0]}」已随全局）`);
-                } else {
-                    flashNote(`已拆 ${pack.segments.length} 段并匹配 ${matched} 段专属 LoRA`);
-                }
-            });
-        } else {
-            flashNote(`已自动拆分为 ${pack.segments.length} 段`);
-        }
+        if (hasHints) resolvePackLoraHints(pack);
+        else flashNote("已自动拆分为 " + pack.segments.length + " 段");
     }
     node.bcSplitScript = runFullScriptSplit;
 
@@ -3400,13 +3556,14 @@ function setupPackDeck(node) {
         if (!pack) {
             const curScript = String(sc?.widgets?.find(w => w.name === "script")?.value || "").trim();
             const initPics = collectInitFirstPics();
+            const initAudios = collectInitAudios();
             pack = {
                 format: PACK_FORMAT,
                 title: "多段场记",
                 active_index: 1,
                 segments: [
-                    {id: "seg_1", title: "第 1 段", duration: defSec, mode: "cut", prompt: curScript, pictures: [...initPics], audios: []},
-                    {id: "seg_2", title: "第 2 段", duration: defSec, mode: "continue", prompt: "", pictures: [...initPics], audios: []}
+                    {id: "seg_1", title: "第 1 段", duration: defSec, mode: "cut", prompt: curScript, pictures: [...initPics], audios: [...initAudios]},
+                    {id: "seg_2", title: "第 2 段", duration: defSec, mode: "continue", prompt: "", pictures: [...initPics], audios: [...initAudios]}
                 ]
             };
         } else {
@@ -3414,7 +3571,7 @@ function setupPackDeck(node) {
             const prevSeg = pack.segments[pack.segments.length - 1];
             const prevDur = prevSeg?.duration || defSec;
             const inheritPics = Array.isArray(prevSeg?.pictures) && prevSeg.pictures.length ? [...prevSeg.pictures] : collectInitFirstPics();
-            pack.segments.push({id: "seg_" + Date.now(), title: `第 ${nextNo} 段`, duration: prevDur, mode: "continue", prompt: "", pictures: inheritPics, audios: []});
+            pack.segments.push({id: "seg_" + Date.now(), title: `第 ${nextNo} 段`, duration: prevDur, mode: "continue", prompt: "", pictures: inheritPics, audios: [...(prevSeg?.audios || [])]});
             pack.active_index = pack.segments.length - 1;
         }
         pasteOpen = false;
@@ -3425,7 +3582,16 @@ function setupPackDeck(node) {
     async function importFile(fileObj) {
         if (!fileObj) return;
         try {
+            const state = packEditState(node);
+            const token = state.importToken = {};
+            const before = packW?.value;
             const pack = await uploadPackBundle(fileObj, upProg);
+            if (packEdits.get(node) !== state || state.importToken !== token) return;
+            if (before !== packW?.value) {
+                flashNote("场记在导入期间已修改，请重新导入", true);
+                return;
+            }
+            packEdits.delete(node);
             pasteOpen = false;
             lastPackSig = "";
             sanitizeShotRangeForTotal(pack.segments.length);
@@ -3436,6 +3602,7 @@ function setupPackDeck(node) {
         }
     }
 
+    node.bcImportFile = importFile;
     packInput.onchange = () => {
         const f = packInput.files?.[0];
         packInput.value = "";
@@ -3459,7 +3626,7 @@ function setupPackDeck(node) {
         pasteToggleBtn.textContent = pasteOpen ? "收起粘贴" : "全片粘贴";
         if (showPaste && pack && document.activeElement !== fullTa) {
             fullTa.value = pack.segments.map((s, i) => {
-                const lTag = s.recipe?.name ? ` @lora:${s.recipe.name}@` : (s.lora_hint ? ` @lora:${s.lora_hint}@` : "");
+                const lTag = formatLoraHint(s.recipe?.name || s.lora_hint);
                 return `&${s.duration}& @${i === 0 ? "cut" : s.mode}@${lTag}\n${s.prompt}`;
             }).join("\n===\n");
         }
@@ -3494,8 +3661,8 @@ function setupPackDeck(node) {
             const skipTag = el("span", titleEl, "ap-seg-skip-tag", "本次跳过");
             skipTag.hidden = true;
 
-            const pCount = (seg.pictures || []).length;
-            const aCount = (seg.audios || []).length;
+            const pCount = (seg.pictures || []).filter(Boolean).length;
+            const aCount = (seg.audios || []).filter(Boolean).length;
             const snippet = String(seg.prompt || "").replace(/\s+/g, " ").trim();
             const subLine = el("div", meta, "ap-seg-sub ap-num");
             if (seg.recipe?.name) {
@@ -3510,7 +3677,7 @@ function setupPackDeck(node) {
             ));
 
             const thumbs = el("div", card, "ap-seg-thumbs");
-            for (const rp of (seg.pictures || []).slice(0, 3)) {
+            for (const rp of (seg.pictures || []).filter(Boolean).slice(0, 3)) {
                 const im = el("img", thumbs, "ap-seg-thumb");
                 im.style.cssText = "width:44px;height:44px;border-radius:11px;";
                 im.src = inputPreviewUrl(rp);
@@ -3547,8 +3714,8 @@ function setupPackDeck(node) {
                 const oldLbl = rerollBtn.textContent;
                 rerollBtn.textContent = "⏳ 入队…";
                 try {
-                    const {segNo} = await rerollSingleSegment(node, idx);
-                    flashNote(`🎲 已提交第 ${String(segNo).padStart(2, "0")} 段单独重抽（新种子 · 有匹配历史时衔接并重拼）`);
+                    const {start, end} = await rerollSingleSegment(node, idx);
+                    flashNote(`🎲 已提交第 ${start}–${end} 段重抽（含依赖续接段）`);
                 } catch (err) {
                     flashNote("单段重抽提交失败: " + (err.message || err), true);
                 } finally {
@@ -3556,7 +3723,7 @@ function setupPackDeck(node) {
                 }
             }, "ap-num");
             rerollBtn.style.cssText = "height:44px !important;padding:0 13px !important;border-radius:12px !important;font-size:13px !important;font-weight:750 !important;";
-            rerollBtn.title = "仅重抽本段（新种子；有同项目历史时重拼完整成片）";
+            rerollBtn.title = "重抽本段及依赖它的续接段（遇独立切镜停止）";
 
             card.onclick = () => {
                 if (pack.active_index === idx) return;
@@ -3572,8 +3739,19 @@ function setupPackDeck(node) {
                         sanitizeShotRangeForTotal(0);
                         writePackToNode(node, null);
                     } else {
+                        if (idx === 0 && usesPreviousTail(pack.segments[1])) {
+                            flashNote("首段不能引用上一段尾帧，请先替换该素材", true);
+                            return;
+                        }
+                        cancelSlotUploads(node, seg, "pictures");
+                        cancelSlotUploads(node, seg, "audios");
                         pack.segments.splice(idx, 1);
+                        if (idx < pack.active_index) pack.active_index--;
                         pack.active_index = Math.min(pack.segments.length - 1, pack.active_index);
+                        pack.segments[0].mode = "cut";
+                        pack.segments.forEach((s, i) => {
+                            if (i >= idx && s.title === "第 " + (i + 2) + " 段") s.title = "第 " + (i + 1) + " 段";
+                        });
                         lastPackSig = "";
                         sanitizeShotRangeForTotal(pack.segments.length);
                         writePackToNode(node, pack, -1);
@@ -3589,16 +3767,8 @@ function setupPackDeck(node) {
                 if (files.length === 1 && /\.(zip|bunnypack|json)$/i.test(files[0].name)) { importFile(files[0]); return; }
                 const imgs = files.filter(f => /\.(png|jpe?g|webp|bmp|gif|tiff?|avif)$/i.test(f.name) || f.type?.startsWith("image/"));
                 if (!imgs.length) return;
-                seg.pictures = seg.pictures || [];
-                const slotsLeft = 9 - seg.pictures.length;
-                if (slotsLeft <= 0) { flashNote(`第 ${idx + 1} 段已满 9 张图`, true); return; }
                 try {
-                    const uploaded = await uploadAssetsBatch(imgs.slice(0, slotsLeft), upProg, `上传到第${idx + 1}段`);
-                    seg.pictures.push(...uploaded);
-                    const dir = idx !== pack.active_index ? (idx > pack.active_index ? 1 : -1) : 0;
-                    pack.active_index = idx;
-                    lastPackSig = "";
-                    writePackToNode(node, pack, dir);
+                    await uploadSegmentMedia(node, seg, "pictures", imgs, upProg, "上传到第" + (idx + 1) + "段");
                 } catch (err) {
                     flashNote("上传失败: " + err.message, true);
                 }
@@ -3628,7 +3798,7 @@ function setupPackDeck(node) {
     const oldConf = node.onConfigure;
     node.onConfigure = function(...a) { const r = oldConf?.apply(this, a); setTimeout(() => { lastPackSig = ""; ensureWide(); renderPackUI(); }, 60); return r; };
     const oldRem = node.onRemoved;
-    node.onRemoved = function(...a) { clearInterval(timer); clearTimeout(noteTimer); return oldRem?.apply(this, a); };
+    node.onRemoved = function(...a) { packEdits.delete(node); clearInterval(timer); clearTimeout(noteTimer); return oldRem?.apply(this, a); };
     node.setSize([1000, 880]);
 }
 
@@ -3658,16 +3828,17 @@ function setupScriptDeck(node) {
         if (!ctx) return;
         navRerollBtn.disabled = true;
         try {
-            const {segNo} = await rerollSingleSegment(node, ctx.idx);
-            setRefInfo(`🎲 已提交第 ${String(segNo).padStart(2, "0")} 段单独重抽（新种子 · 自动接上段尾帧）`);
+            const {start, end} = await rerollSingleSegment(node, ctx.idx);
+            setRefInfo(`🎲 已提交第 ${start}–${end} 段重抽（含依赖续接段）`);
         } catch (err) {
             setRefInfo("重抽失败: " + (err.message || err), true);
         } finally {
             setTimeout(() => { navRerollBtn.disabled = false; }, 1200);
         }
     });
+    navRerollBtn.classList.add("ap-nav-reroll");
     navRerollBtn.style.cssText = "height:34px !important;padding:0 11px !important;border-radius:9px !important;font-size:12.5px !important;font-weight:750 !important;";
-    navRerollBtn.title = "仅重抽当前显示的这一段（自动换新种子并衔接上段尾帧）";
+    navRerollBtn.title = "重抽当前段及依赖它的续接段（遇独立切镜停止）";
     banner.append(packNav);
 
     // Clean ⋯ Overflow Menu (Holds Audio drawer, Toggle/Clear All Images, Delete Current Segment)
@@ -3760,10 +3931,64 @@ function setupScriptDeck(node) {
     pureTextToggleBtn.hidden = true;
     const refCountPill = el("span", refHeadRight, "ap-pill ap-num", "0 图 · 纯文字直出");
 
-    const upProg = makeUploadProgress(refCard);
+    const sharedRefRow = el("div", refCard, "ap-row ap-shared-ref-row");
+    const applyPics = btn(sharedRefRow, "图片套用全段", () => applyRefsToAll("pictures"));
+    const applyAudio = btn(sharedRefRow, "音频套用全段", () => applyRefsToAll("audios"));
+    const audioToggle = btn(sharedRefRow, "参考音频 A1–A3", () => { audioRow.hidden = !audioRow.hidden; });
+    function removeSegmentRef(kind, index) {
+        const ctx = getPackCtx();
+        if (!ctx) return;
+        const tags = refTags(ctx.seg, kind);
+        const conflict = [...tags].filter(no => index == null || no === index + 1);
+        if (conflict.length) {
+            const prefix = kind === "pictures" ? "P" : "A";
+            setRefInfo("请先移除提示词中的素材引用：" + conflict.map(n => prefix + n).join("、"), true);
+            return;
+        }
+        const next = index == null ? [] : [...(ctx.seg[kind] || [])];
+        if (index != null) next[index] = "";
+        cancelSlotUploads(ctx.pNode, ctx.seg, kind, index);
+        ctx.seg[kind] = trimRefSlots(next);
+        lastRefSig = "";
+        writePackToNode(ctx.pNode, ctx.pack);
+    }
+    function applyRefsToAll(kind) {
+        const ctx = getPackCtx();
+        if (!ctx) return;
+        const assets = [...(ctx.seg[kind] || [])];
+        if (!assets.some(Boolean)) return;
+        if (kind === "pictures" && assets.some(a => /^(?:@prev_tail|@tail|<prev_tail>|prev_tail)$/i.test(a))) {
+            setRefInfo("尾帧占位不能套用到首段，请先移除尾帧占位", true);
+            return;
+        }
+        const label = kind === "pictures" ? "参考图" : "参考音频";
+        const invalid = [];
+        ctx.pack.segments.forEach((seg, i) => {
+            const prefix = kind === "pictures" ? "P" : "A";
+            const missing = [...refTags(seg, kind)].filter(n => !assets[n - 1]);
+            if (missing.length) invalid.push("第 " + (i+1) + " 段 " + missing.map(n => prefix+n).join("/"));
+        });
+        if (invalid.length) {
+            setRefInfo("未套用，以下引用会失效：" + invalid.join("、"), true);
+            return;
+        }
+        if (ctx.pack.segments.some((s, i) => i !== ctx.idx && (s[kind] || []).length && JSON.stringify(s[kind]) !== JSON.stringify(assets))
+            && !localizedConfirm(`将本段${label}覆盖至全片 ${ctx.pack.segments.length} 段？其他类型素材、提示词和 LoRA 不变。`)) return;
+        for (const s of ctx.pack.segments) {
+            if (s.id === ctx.seg.id) continue;
+            cancelSlotUploads(ctx.pNode, s, kind);
+            s[kind] = [...assets];
+        }
+        lastRefSig = "";
+        writePackToNode(ctx.pNode, ctx.pack);
+        setRefInfo(`已将本段${label}套用至全部 ${ctx.pack.segments.length} 段`);
+    }
+    applyPics.title = "把当前段参考图按相同编号套用到全部段落";
+    applyAudio.title = "把当前段参考音频按相同编号套用到全部段落";
+        const upProg = makeUploadProgress(refCard);
     const refStrip = el("div", refCard, "ap-ref-strip");
     const audioRow = el("div", refCard, "ap-audio-row");
-    audioRow.hidden = true;
+    audioRow.hidden = false;
     const refHint = el("div", refCard, "ap-note");
     refHint.hidden = true;
 
@@ -3832,27 +4057,31 @@ function setupScriptDeck(node) {
         }
     }
 
+    const pendingManual = new WeakMap();
+
+    function reserveManualUpload(src, field) {
+        const request = {source:src, prior:src.widgets?.find(w => w.name === field)?.value, mode:src.mode};
+        pendingManual.set(src, request);
+        return request;
+    }
+
+    function canCommitManual(request, src, field) {
+        return request.source === src && pendingManual.get(src) === request &&
+            src.mode === request.mode && src.widgets?.find(w => w.name === field)?.value === request.prior && !getPackCtx();
+    }
+
+    function releaseManualUpload(request) {
+        if (pendingManual.get(request.source) === request) pendingManual.delete(request.source);
+    }
+
     async function uploadToSlotKey(monitor, key, fieldName, label, fileObj, defer = false) {
         const ctx = getPackCtx();
         if (ctx) {
             if (!fileObj) return false;
             try {
-                const [relPath] = await uploadAssetsBatch([fileObj], upProg, `上传 ${label}`);
-                if (fieldName === "image") {
-                    ctx.seg.pictures = ctx.seg.pictures || [];
-                    const idx0 = Math.max(0, replaceSlotIdx - 1);
-                    if (idx0 < ctx.seg.pictures.length) ctx.seg.pictures[idx0] = relPath;
-                    else if (ctx.seg.pictures.length < 9) ctx.seg.pictures.push(relPath);
-                } else {
-                    ctx.seg.audios = ctx.seg.audios || [];
-                    const aIdx = Math.max(0, (Number(key.split("_")[1]) || 1) - 1);
-                    while (ctx.seg.audios.length < aIdx) ctx.seg.audios.push("");
-                    ctx.seg.audios[aIdx] = relPath;
-                    ctx.seg.audios = ctx.seg.audios.filter(Boolean).slice(0, 3);
-                }
-                lastRefSig = "";
-                writePackToNode(ctx.pNode, ctx.pack);
-                return true;
+                const slot = Number(key.split("_")[1]) - 1;
+                const kind = fieldName === "image" ? "pictures" : "audios";
+                return await uploadSegmentMedia(ctx.pNode, ctx.seg, kind, [fileObj], upProg, "上传 " + label, slot);
             } catch (e) {
                 setRefInfo("上传失败: " + e.message, true);
                 return false;
@@ -3861,10 +4090,12 @@ function setupScriptDeck(node) {
         if (!fileObj || !monitor) return false;
         const src = getRefSourceNode(monitor, key);
         if (!src) { if (!defer) setRefInfo("未连接 " + key, true); return false; }
+        const request = reserveManualUpload(src, fieldName);
         try {
             const relPath = defer
                 ? await uploadAssetToInput(fileObj)
                 : (await uploadAssetsBatch([fileObj], upProg, `上传 ${label}`))[0];
+            if (!canCommitManual(request, getRefSourceNode(monitor, key), fieldName)) return false;
             const w = src.widgets?.find(y => y.name === fieldName);
             if (!w) throw Error("缺少字段 " + fieldName);
             if (Array.isArray(w.options?.values) && !w.options.values.includes(relPath)) w.options.values.push(relPath);
@@ -3875,6 +4106,8 @@ function setupScriptDeck(node) {
         } catch (e) {
             if (!defer) setRefInfo("上传失败: " + e.message, true);
             return false;
+        } finally {
+            releaseManualUpload(request);
         }
     }
 
@@ -3882,13 +4115,8 @@ function setupScriptDeck(node) {
         const rawFiles = [...(fileList || [])];
         if (rawFiles.length === 1 && /\.(zip|bunnypack|json)$/i.test(rawFiles[0].name)) {
             const pNode = findPackNode(node);
-            if (pNode) {
-                try {
-                    const pack = await uploadPackBundle(rawFiles[0], upProg);
-                    writePackToNode(pNode, pack, 1);
-                } catch (e) {
-                    setRefInfo("场记包导入失败: " + e.message, true);
-                }
+            if (pNode?.bcImportFile) {
+                await pNode.bcImportFile(rawFiles[0]);
                 return;
             }
         }
@@ -3897,14 +4125,8 @@ function setupScriptDeck(node) {
 
         const ctx = getPackCtx();
         if (ctx) {
-            ctx.seg.pictures = ctx.seg.pictures || [];
-            const availCount = 9 - ctx.seg.pictures.length;
-            if (availCount <= 0) { setRefInfo("本段已满 9 张图，悬停图片可替换或删除", true); return; }
             try {
-                const paths = await uploadAssetsBatch(files.slice(0, availCount), upProg, `上传参考图`);
-                ctx.seg.pictures.push(...paths);
-                lastRefSig = "";
-                writePackToNode(ctx.pNode, ctx.pack);
+                await uploadSegmentMedia(ctx.pNode, ctx.seg, "pictures", files, upProg, "上传参考图");
             } catch (e) {
                 setRefInfo("上传失败: " + e.message, true);
             }
@@ -3916,18 +4138,24 @@ function setupScriptDeck(node) {
         const emptySlots = [], mutedSlots = [];
         for (let i = 1; i <= 9; i++) {
             const src = getRefSourceNode(monitor, "picture_" + i);
-            if (src?.type !== "LoadImage") continue;
+            if (src?.type !== "LoadImage" || pendingManual.has(src)) continue;
             if (!src.widgets?.find(w => w.name === "image")?.value) emptySlots.push(i);
             else if (src.mode !== 0) mutedSlots.push(i);
         }
         const avail = [...emptySlots, ...mutedSlots];
         if (!avail.length) { setRefInfo("P1–P9 已满，悬停图片点替换", true); return; }
-        const batch = files.slice(0, avail.length);
+        if (files.length > avail.length) {
+            setRefInfo("剩余素材槽位不足，请减少文件数或替换现有素材", true);
+            return;
+        }
+        const batch = files;
+        const requests = batch.map((_,i) => reserveManualUpload(getRefSourceNode(monitor, "picture_" + avail[i]), "image"));
         try {
             const paths = await uploadAssetsBatch(batch, upProg, "上传参考图");
             paths.forEach((relPath, idx) => {
                 const slot = avail[idx];
                 const src = getRefSourceNode(monitor, "picture_" + slot);
+                if (!canCommitManual(requests[idx], src, "image")) return;
                 const w = src?.widgets?.find(y => y.name === "image");
                 if (w) {
                     if (Array.isArray(w.options?.values) && !w.options.values.includes(relPath)) w.options.values.push(relPath);
@@ -3942,6 +4170,8 @@ function setupScriptDeck(node) {
             findDeckNode(node)?.bcSyncUI?.();
         } catch (e) {
             setRefInfo("上传失败: " + e.message, true);
+        } finally {
+            requests.forEach(releaseManualUpload);
         }
     }
 
@@ -3955,9 +4185,7 @@ function setupScriptDeck(node) {
     function toggleAllImages() {
         const ctx = getPackCtx();
         if (ctx) {
-            ctx.seg.pictures = [];
-            lastRefSig = "";
-            writePackToNode(ctx.pNode, ctx.pack);
+            removeSegmentRef("pictures", null);
             return;
         }
         const monitor = findMonitorNode(node);
@@ -3996,9 +4224,7 @@ function setupScriptDeck(node) {
                 const curA = ctx.seg.audios?.[idx - 1];
                 if (!curA) af.click();
                 else {
-                    ctx.seg.audios.splice(idx - 1, 1);
-                    lastRefSig = "";
-                    writePackToNode(ctx.pNode, ctx.pack);
+                    removeSegmentRef("audios", idx - 1);
                 }
                 return;
             }
@@ -4041,25 +4267,31 @@ function setupScriptDeck(node) {
 
             const pics = ctx.seg.pictures || [];
             const auds = ctx.seg.audios || [];
+            applyPics.hidden = false;
+            applyAudio.hidden = false;
+            const picCount = pics.filter(Boolean).length;
+            const audCount = auds.filter(Boolean).length;
+            applyPics.disabled = !picCount || ctx.pack.segments.length < 2;
+            applyAudio.disabled = !audCount || ctx.pack.segments.length < 2;
             for (const a of audioChips) {
                 const val = auds[a.idx - 1] || "";
                 a.chip.classList.toggle("enabled", !!val);
                 a.nameEl.textContent = val ? basename(val) : "拖入参考音频";
                 a.upBtn.disabled = false;
             }
-            if (auds.length > 0 && audioRow.hidden) audioRow.hidden = false;
             pureTextToggleBtn.hidden = true;
-            refCountPill.textContent = auds.length > 0
-                ? `${pics.length} 图 · ${auds.length} 音`
-                : (pics.length > 0 ? `${pics.length} 图` : "0 图 · 纯文字直出");
-            refCountPill.className = "ap-pill ap-num" + (pics.length || auds.length ? " blue" : "");
+            refCountPill.textContent = audCount > 0
+                ? (picCount + " 图 · " + audCount + " 音")
+                : (picCount > 0 ? picCount + " 图" : "0 图 · 纯文字直出");
+            refCountPill.className = "ap-pill ap-num" + (picCount || audCount ? " blue" : "");
 
-            const sig = "PACK:" + ctx.idx + ":" + JSON.stringify([pics, auds]);
+            const sig = "PACK:" + JSON.stringify([ctx.idx, ctx.seg.id, ctx.seg.title, pics, auds]);
             if (sig === lastRefSig) return;
             lastRefSig = sig;
 
             refStrip.replaceChildren();
             pics.forEach((val, pIdx) => {
+                if (!val) return;
                 const slotNo = pIdx + 1;
                 const tile = el("div", refStrip, "ap-ref-card enabled");
                 tile.title = `P${slotNo} · ${basename(val)}`;
@@ -4085,9 +4317,7 @@ function setupScriptDeck(node) {
                 }, "", "替换");
                 action(bar, "close", "", e => {
                     e.stopPropagation();
-                    ctx.seg.pictures.splice(pIdx, 1);
-                    lastRefSig = "";
-                    writePackToNode(ctx.pNode, ctx.pack);
+                    removeSegmentRef("pictures", pIdx);
                 }, "", "移除");
 
                 tile.onclick = () => openImageLightbox(inputPreviewUrl(val), `${ctx.seg.title} · P${slotNo} · ${basename(val)}`);
@@ -4100,11 +4330,11 @@ function setupScriptDeck(node) {
                 });
             });
 
-            if (pics.length < 9) {
-                const addCard = el("div", refStrip, "ap-ref-add" + (pics.length === 0 ? " wide" : ""));
+            if (picCount < 9) {
+                const addCard = el("div", refStrip, "ap-ref-add" + (picCount === 0 ? " wide" : ""));
                 icon(addCard, "plus", 26);
-                el("span", addCard, "", pics.length === 0 ? `添加「${ctx.seg.title}」专属参考图` : "添加本段图");
-                addCard.onclick = () => { replaceSlotIdx = pics.length + 1; multiImgInput.click(); };
+                el("span", addCard, "", picCount === 0 ? `添加「${ctx.seg.title}」专属参考图` : "添加本段图");
+                addCard.onclick = () => multiImgInput.click();
                 addCard.addEventListener("dragover", e => { e.preventDefault(); e.stopPropagation(); addCard.classList.add("dragover"); });
                 addCard.addEventListener("dragleave", () => addCard.classList.remove("dragover"));
                 addCard.addEventListener("drop", e => {
@@ -4116,6 +4346,8 @@ function setupScriptDeck(node) {
         }
 
         packNav.hidden = true;
+        applyPics.hidden = true;
+        applyAudio.hidden = true;
         refKickerTxt.textContent = "参考图";
 
         const monitor = findMonitorNode(node);
@@ -4156,7 +4388,6 @@ function setupScriptDeck(node) {
             a.upBtn.disabled = !src || !editable;
             audSnap.push(val + ":" + (enabled ? 1 : 0));
         }
-        if (activeAud > 0 && audioRow.hidden) audioRow.hidden = false;
         if (boundImgCount > 0) {
             pureTextToggleBtn.hidden = false;
             pureTextToggleBtn.textContent = activeImg > 0 ? "停用参考 · 纯文字" : "恢复启用参考图";
@@ -4314,14 +4545,111 @@ function setupScriptDeck(node) {
 // ============================================================================
 // 2. BOTTOM-LEFT: BunnyCombatDeck (54-58px Giant Controls, Zero Clutter Inputs)
 // ============================================================================
+const EXPORT_QUALITIES = [
+    ["高质量 High", "高质量", "MP4 · CRF 4，减少压缩色块，文件较大"],
+    ["无损 Lossless", "无损", "高质量 MP4 + 无损 MKV 母版，磁盘占用最大"],
+    ["兼容 Standard", "兼容", "MP4 · CRF 12，文件较小，暗部可能出现色块"],
+];
+
+// Only the actual pack feeding this deck may receive seed updates.
+function deckPackNode(deck) {
+    const script = getRefSourceNode(deck, "script_in") || getRefSourceNode(deck, "script");
+    const source = script?.type === "BunnyCombatScript" ? getRefSourceNode(script, "pack_in") : script;
+    return source?.type === "BunnyCombatPack" ? source : null;
+}
+
+const pendingSeedLocks = new WeakMap();
+
+function isLastRunSeedLocked(deck, pack) {
+    const run = deck?.bcLastRun;
+    const field = name => deck?.widgets?.find(w => w.name === name)?.value;
+    if (!run || run.packNode !== deckPackNode(deck) || (run.packNode && packEdits.get(run.packNode) !== run.packEpoch) ||
+        field("seed_mode") !== SEED_FIXED ||
+        Number(field("seed")) !== deck.bcLastSeed || String(field("shot_range") || "").trim()) return false;
+    if (!pack) return !Object.keys(run.ids).length;
+    const entries = Object.entries(run.seeds);
+    return entries.length > 0 && (run.rangeOnly || entries.length === pack.segments.length) && entries.every(([shot, seed]) => {
+        const seg = pack.segments[Number(shot) - 1];
+        return seg?.seed === seed && String(seg?.id) === run.ids[shot];
+    });
+}
+
+function lockLastRunSeed(deck) {
+    const packNode = deckPackNode(deck);
+    const pack = readPackFromNode(packNode);
+    const field = k => deck?.widgets?.find(w => w.name === k);
+    const notify = (message, error = false) => {
+        deck?.bcSeedNotice?.(message, error);
+        packNode?.bcSeedNotice?.(message, error);
+        return !error;
+    };
+    const run = deck?.bcLastRun;
+    const valid = seed => Number.isSafeInteger(seed) && seed >= 0 && seed <= 2 ** 48;
+    if (!run || !valid(deck.bcLastSeed) || !field("seed") || !field("seed_mode") || !field("shot_range")) {
+        return notify("缺少上次运行的实际种子，请先完成一次渲染。", true);
+    }
+    const entries = Object.entries(run.seeds);
+    const mismatch = "上次运行的分段与当前场记不一致，未修改种子。";
+    if (run.packNode && packEdits.get(run.packNode) !== run.packEpoch) return notify(mismatch, true);
+    if (pack) {
+        // Validate every ID before changing any widget, including retained shots.
+        if (!entries.length || run.packNode !== packNode || (!run.rangeOnly && entries.length !== pack.segments.length)) {
+            return notify(mismatch, true);
+        }
+        for (const [shot, seed] of entries) {
+            const segment = pack.segments[Number(shot) - 1];
+            if (!/^[1-9]\d*$/.test(shot) || !valid(seed) || !segment?.id || String(segment.id) !== run.ids[shot]) {
+                return notify(mismatch, true);
+            }
+        }
+        const replacing = entries.some(([shot, seed]) => {
+            const old = pack.segments[Number(shot) - 1].seed;
+            return old != null && old !== seed;
+        });
+        if (replacing) {
+            const key = JSON.stringify(pack.segments.map(s => [s.id, s.seed]));
+            const pending = pendingSeedLocks.get(deck);
+            if (pending?.run !== run || pending.key !== key || Date.now() >= pending.until) {
+                pendingSeedLocks.set(deck, {run, key, until: Date.now() + 5000});
+                return notify("将覆盖已有段种子，5 秒内再次点击锁定以确认。", true);
+            }
+        }
+        pendingSeedLocks.delete(deck);
+        for (const [shot, seed] of entries) pack.segments[Number(shot) - 1].seed = seed;
+        writePackToNode(packNode, pack);
+    } else if (Object.keys(run.ids).length || run.packNode !== packNode) {
+        return notify(mismatch, true);
+    }
+    setWidgetValue(deck, field("seed"), deck.bcLastSeed);
+    setWidgetValue(deck, field("seed_mode"), SEED_FIXED);
+    setWidgetValue(deck, field("shot_range"), "");
+    deck.bcSyncUI?.();
+    packNode?.bcSyncUI?.();
+    return notify(pack
+        ? `已锁定 ${entries.length} 段的实际种子，已清空重抽范围。`
+        : "已锁定实际基准种子并清空重抽范围。纯文本无法逐段锁定历史保留片段。");
+}
+
+const SOL_FALLBACK_LABELS = {
+    existing_attention_patch: "SOL 已回退：保留现有注意力补丁",
+    legacy_kj_wrapper: "SOL 已回退：旧 KJ 与原生 SOL 不兼容，保留低显存路径",
+    native_interface: "SOL 已回退：原生节点接口不匹配",
+    native_unavailable: "SOL 已回退：当前环境没有可用的原生 SOL 内核",
+};
+function solFallbackText(engine) {
+    return engine?.requested && !engine.active && engine.fallback_reason
+        ? (SOL_FALLBACK_LABELS[engine.fallback_reason] || "SOL 已回退：保留原有注意力路径") : "";
+}
+
 function setupDeck(node) {
     const field = k => node.widgets?.find(w => w.name === k);
 
-    for (const k of ["script", "mp", "aspect", "seed", "recipe", "seed_mode", "low_vram", "sol", "context_frames", "default_sec", "shot_range"]) {
+    for (const k of ["script", "mp", "aspect", "seed", "recipe", "seed_mode", "low_vram", "sol", "context_frames", "default_sec", "shot_range", "export_quality", "sampling_profile"]) {
         hideWidget(field(k), false);
     }
 
     const wrap = el("div", null, "ap-shell");
+    wrap.style.gap = "10px";
     addBlockBanner(wrap, "02", "画面规格");
 
     // Minimal Single-Line Status Strip
@@ -4426,7 +4754,7 @@ function setupDeck(node) {
 
     const timeHero = el("div", timeCard, "ap-hero-val ap-num");
     timeHero.style.cursor = "pointer";
-    timeHero.title = "点击手输默认单段时长（0.5 – 15 秒）";
+    timeHero.title = "点击手输默认单段时长（1.0 – 15 秒）";
     const totalSecText = el("span", timeHero, "", "5.0s");
     const defSecSub = el("span", timeHero, "ap-hero-sub", "5s/段");
     timeHero.onclick = () => {
@@ -4490,6 +4818,66 @@ function setupDeck(node) {
         findPackNode(findScriptNode(node) || node)?.bcSyncUI?.();
     }, "ap-big-btn", "摇出新种子并自动固定");
 
+    let clearSeedDraft = null, clearSeedUntil = 0, noticeTimer;
+    const releaseBtn = btn(seedRow, "清除段种子", () => {
+        const packNode = deckPackNode(node);
+        const pack = readPackFromNode(packNode);
+        if (!pack?.segments.some(s => s.seed != null)) return;
+        const key = JSON.stringify(pack.segments.map(s => [s.id, s.seed]));
+        if (key !== clearSeedDraft || Date.now() >= clearSeedUntil) {
+            clearSeedDraft = key;
+            clearSeedUntil = Date.now() + 5000;
+            syncUI();
+            return;
+        }
+        clearSeedDraft = null;
+        for (const seg of pack.segments) delete seg.seed;
+        writePackToNode(packNode, pack);
+        node.bcSeedNotice("已清除全部段种子，各段将跟随基准种子。");
+        syncUI();
+    }, "ap-big-btn");
+    releaseBtn.title = "段种子优先于基准种子。连点两次清除全部段种子，包括导入的种子。";
+    const notice = el("span", seedCard, "ap-note");
+    notice.hidden = true;
+    node.bcSeedNotice = (message, isError = false) => {
+        clearTimeout(noticeTimer);
+        notice.textContent = message;
+        notice.style.color = isError ? "var(--ap-red-text)" : "";
+        notice.hidden = false;
+        noticeTimer = setTimeout(() => { notice.hidden = true; }, 7000);
+    };
+
+    // Compact sibling row keeps the existing seed and export controls unchanged.
+    const profileGroup = el("div", wrap, "ap-row");
+    profileGroup.hidden = !field("sampling_profile");
+    el("span", profileGroup, "ap-kicker", "采样档位");
+    const profileSeg = el("div", profileGroup, "ap-mini-seg ap-num");
+    const profileBtns = {};
+    for (const [key, label, tip] of [
+        ["basic", "基础 7+4", "原版 Sigma：一采 7 步 + 二采 4 步（11 步）"],
+        ["advanced", "进阶 12+3", "进阶 Sigma：一采 12 步 + 二采 3 步（15 步）"],
+    ]) {
+        const b = btn(profileSeg, label, () => {
+            setWidgetValue(node, field("sampling_profile"), key);
+            syncUI();
+        });
+        b.title = tip;
+        profileBtns[key] = b;
+    }
+
+    const qualityRow = el("div", wrap, "ap-row");
+    qualityRow.hidden = !field("export_quality");
+    el("span", qualityRow, "ap-kicker", "导出画质");
+    const qualitySeg = el("div", qualityRow, "ap-seg");
+    const qualityBtns = EXPORT_QUALITIES.map(([value, label, hint]) => {
+        const button = btn(qualitySeg, label, () => {
+            setWidgetValue(node, field("export_quality"), value);
+            syncUI();
+        });
+        button.title = hint;
+        return button;
+    });
+    const qualityNote = el("span", qualityRow, "ap-note ap-grow");
     // Collapsible Advanced Engine & Instant VRAM/RAM Purge Bar
     const footBar = el("div", wrap, "ap-foot-bar");
     icon(footBar, "tune", 16);
@@ -4550,10 +4938,7 @@ function setupDeck(node) {
     solToggle.onclick = () => { setWidgetValue(node, field("sol"), !field("sol")?.value); syncUI(); };
 
     const lockLastBtn = action(dr2, "lock", "", () => {
-        if (node.bcLastSeed == null) return;
-        setWidgetValue(node, field("seed"), Number(node.bcLastSeed));
-        setWidgetValue(node, field("seed_mode"), SEED_FIXED);
-        syncUI();
+        lockLastRunSeed(node);
     }, "", "锁定上次运行种子");
     lockLastBtn.style.height = "38px";
     const lockLastText = el("span", lockLastBtn, "", "锁上次种子");
@@ -4565,7 +4950,7 @@ function setupDeck(node) {
         shareBtn.disabled = true;
         try {
             await exportWorkflowShareArchive(node);
-            engineBadge.textContent = "已导出 (.zip)";
+            engineBadge.textContent = "已导出（不含素材，请见包内清单）";
         } catch (e) {
             engineBadge.textContent = "导出失败: " + e.message;
         } finally {
@@ -4578,11 +4963,11 @@ function setupDeck(node) {
     fetchSharedEngineCaps().then(d => { caps = d; syncUI(); }).catch(() => {});
 
     function getActiveScriptText() {
-        const linked = getLinkedInputNode(node, "script_in") || getLinkedInputNode(node, "script");
-        const scNode = (linked?.type === "BunnyCombatScript" ? linked : null) || findNodeByType(node.graph, "BunnyCombatScript");
-        const pNode = findPackNode(scNode || node);
+        const linked = getRefSourceNode(node, "script_in") || getRefSourceNode(node, "script");
+        const scNode = linked?.type === "BunnyCombatScript" ? linked : null;
+        const pNode = deckPackNode(node);
         const pVal = pNode?.widgets?.find(w => w.name === "pack_data")?.value;
-        if (parsePackObject(pVal)) return pVal;
+        if (parsePackObject(pVal, true)) return pVal;
         if (scNode) {
             const w = scNode.widgets?.find(x => x.name === "script" || x.name === "text" || x.type === "customtext");
             if (w && typeof w.value === "string") return w.value;
@@ -4607,7 +4992,28 @@ function setupDeck(node) {
 
         const secVal = Number(field("default_sec")?.value ?? 5.0);
         for (const p of secPresetBtns) p.btn.classList.toggle("active", Math.abs(secVal - p.sec) < 0.01);
-        const sum = parseScriptSummary(getActiveScriptText(), secVal);
+        const activeText = getActiveScriptText();
+        const sum = parseScriptSummary(activeText, secVal);
+        const pack = parsePackObject(activeText, true);
+        const seeded = pack?.segments.filter(s => s.seed != null).length || 0;
+        releaseBtn.hidden = !seeded || !deckPackNode(node);
+        if (seeded) {
+            const armed = Date.now() < clearSeedUntil && clearSeedDraft === JSON.stringify(pack.segments.map(s => [s.id, s.seed]));
+            releaseBtn.textContent = armed ? "确认清除全部段种子" : `清除段种子（${seeded}）`;
+            releaseBtn.classList.toggle("warn", armed);
+        }
+        const profile = field("sampling_profile")?.value === "advanced" ? "advanced" : "basic";
+        for (const [key, b] of Object.entries(profileBtns)) {
+            b.disabled = !field("sampling_profile");
+            b.classList.toggle("active", profile === key);
+        }
+        const quality = EXPORT_QUALITIES.find(q => q[0] === field("export_quality")?.value) || EXPORT_QUALITIES[0];
+        qualityBtns.forEach((button, i) => {
+            const active = quality === EXPORT_QUALITIES[i];
+            button.classList.toggle("active", active);
+            button.setAttribute("aria-pressed", String(active));
+        });
+        qualityNote.textContent = quality[2];
         segCountPill.textContent = sum.count + " 段";
         totalSecText.textContent = sum.seconds.toFixed(1) + "s";
         defSecSub.textContent = sum.isPack ? `${sum.count}段合计` : `${secVal}s/段`;
@@ -4622,7 +5028,7 @@ function setupDeck(node) {
 
         if (node.bcLastSeed != null) {
             lockLastBtn.disabled = false;
-            lockLastText.textContent = "锁上次 " + String(node.bcLastSeed).slice(-6);
+            lockLastText.textContent = (isLastRunSeedLocked(node, pack) ? "已锁 " : "锁上次 ") + String(node.bcLastSeed).slice(-6);
         } else {
             lockLastBtn.disabled = true;
             lockLastText.textContent = "锁上次种子";
@@ -4636,19 +5042,31 @@ function setupDeck(node) {
         const rangeVal = String(field("shot_range")?.value ?? "").trim();
         if (document.activeElement !== rangeInput) rangeInput.value = rangeVal;
         rangeBadgeBtn.hidden = !rangeVal;
-        if (rangeVal) rangeBadgeBtn.textContent = `🎯 仅跑段 ${rangeVal} ✕`;
+        let actualLabel = rangeVal;
+        if (rangeVal) {
+            const request = parseShotRangePreview(rangeVal, sum.count);
+            const source = pack || parseFullScriptToPack(activeText, secVal, [], "", true);
+            const end = request.valid ? extendContinuousRangePreview(source, request.end) : request.end;
+            if (request.valid) actualLabel = request.start === end ? String(end) : `${request.start}–${end}`;
+            rangeBadgeBtn.textContent = request.valid ? `🎯 仅跑段 ${actualLabel} ✕` : "⚠ 范围无效 ✕";
+            rangeBadgeBtn.title = !request.valid ? "请填写有效重抽范围，例如 2-4"
+                : end > request.end ? `申请 ${rangeVal} 段，实际重抽 ${actualLabel} 段（包含后续续接，直至独立切镜）。点击恢复全片`
+                : "当前仅渲染指定分段范围 · 点击恢复渲染全片";
+        }
 
         const lowOn = !!field("low_vram")?.value;
         const solOn = !!field("sol")?.value;
+        const lastSolFallback = solOn ? solFallbackText(node.bcRuntimeEngine) : "";
         lowToggle.classList.toggle("on", lowOn);
-        solToggle.classList.toggle("on", solOn && (!caps || caps.sol));
-        solToggle.classList.toggle("warn", solOn && !!caps && !caps.sol);
-        solLabel.textContent = !caps ? "SOL" : caps.sol ? "SOL 就绪" : "SOL 未装";
+        solToggle.classList.toggle("on", solOn && !lastSolFallback && (!caps || caps.sol));
+        solToggle.classList.toggle("warn", solOn && (!!lastSolFallback || (!!caps && !caps.sol)));
+        solLabel.textContent = lastSolFallback ? "SOL 已回退" : !caps ? "SOL" : caps.sol ? "SOL 就绪" : "SOL 未装";
+        solToggle.title = lastSolFallback || "SOL 稀疏注意力硬件加速开关";
         if (caps) engineBadge.textContent = "kitchen " + caps.kitchen + (caps.cuda ? " · CUDA" : "");
 
-        const solShort = !solOn ? "SOL 关" : !caps ? "SOL" : caps.sol ? "SOL 开" : "SOL 无";
-        footSummary.textContent = "续接 " + ctxVal + "帧 · " + (rangeVal ? "段 " + rangeVal + " · " : "") + solShort + " · 每步自动清显存";
-        const hasPackPanel = !!findPackNode(findScriptNode(node) || node);
+        const solShort = !solOn ? "SOL 关" : lastSolFallback ? "SOL 已回退" : !caps ? "SOL" : caps.sol ? "SOL 开" : "SOL 无";
+        footSummary.textContent = "续接 " + ctxVal + "帧 · " + (rangeVal ? "段 " + actualLabel + " · " : "") + solShort + " · 每步自动清显存";
+        const hasPackPanel = !!deckPackNode(node);
         footBar.hidden = hasPackPanel;
         if (hasPackPanel) drawer.hidden = true;
 
@@ -4662,8 +5080,8 @@ function setupDeck(node) {
                 if (s && s.mode === 0 && s.widgets?.find(w => w.name === "image")?.value) activeRefCnt++;
             }
         }
-        const linkedLora2 = getLinkedInputNode(node, "recipe_in");
-        const loraNode = (linkedLora2?.type === "BunnyCombatLoRA" ? linkedLora2 : null) || findNodeByType(node.graph, "BunnyCombatLoRA");
+        const linkedLora2 = getRefSourceNode(node, "recipe_in") || getRefSourceNode(node, "recipe");
+        const loraNode = linkedLora2?.type === "BunnyCombatLoRA" ? linkedLora2 : null;
         const lStat = loraNode?.bcHealth;
         const customLoraSuffix = sum.isPack && sum.customLoras > 0 ? `(${sum.customLoras}段独立)` : "";
         const loraShort = lStat
@@ -4687,7 +5105,7 @@ function setupDeck(node) {
     const oldConf = node.onConfigure;
     node.onConfigure = function(...a) { const r = oldConf?.apply(this, a); setTimeout(() => { ensureWide(); syncUI(); }, 60); return r; };
     const oldRem = node.onRemoved;
-    node.onRemoved = function(...a) { clearInterval(timer); return oldRem?.apply(this, a); };
+    node.onRemoved = function(...a) { clearInterval(timer); clearTimeout(noticeTimer); return oldRem?.apply(this, a); };
     node.setSize([1320, 760]);
 }
 
@@ -4713,10 +5131,15 @@ function setupLoraDeck(node) {
     const moreLora = makeMoreMenu(null, (pop, close) => {
         btn(pop, "＋ 添加 LoRA 模型", () => { close(); handlePickRow(-1); });
         btn(pop, dirty ? "💾 保存更改到书架 ●" : "💾 保存到配方书架", () => { close(); saveToShelf(); });
-        btn(pop, "📥 导入 .bunnylora 配方", () => { close(); uploadIn.click(); });
+        btn(pop, "📥 导入 .bunnylora 配方", () => { close(); importTarget = captureTarget(); uploadIn.click(); });
         btn(pop, "📤 导出分享 .bunnylora", () => {
             close();
-            try { exportOne(cleanRecipe(readRecipe())); setStatus("已导出 .bunnylora"); }
+            try {
+                const recipe = cleanRecipe(readRecipe());
+                if (!recipe.rows.length) throw Error("至少保留一行 LoRA，如需停用请关闭开关。");
+                exportOne(recipe);
+                setStatus("已导出 .bunnylora");
+            }
             catch (e) { setStatus(e.message, true); }
         });
         btn(pop, showDeleteBtns ? "✓ 完成移除编辑" : "🗑 移除某个 LoRA…", () => {
@@ -4807,7 +5230,9 @@ function setupLoraDeck(node) {
     }
 
     function getLoraPackCtx() {
-        const pNode = findPackNode(node);
+        const deck = findDeckNode(node);
+        if ((getRefSourceNode(deck, "recipe_in") || getRefSourceNode(deck, "recipe")) !== node) return null;
+        const pNode = deckPackNode(deck);
         const pack = readPackFromNode(pNode);
         if (!pNode || !pack || !Array.isArray(pack.segments) || !pack.segments.length) return null;
         const idx = Math.max(0, Math.min(pack.segments.length - 1, Number(pack.active_index) || 0));
@@ -4816,7 +5241,7 @@ function setupLoraDeck(node) {
         if (seg?.recipe && typeof seg.recipe === "object") {
             try { segRec = cleanRecipe(seg.recipe); } catch { segRec = null; }
         }
-        return {pNode, pack, idx, seg, isCustom: !!segRec, segRec};
+        return {pNode, pack, idx, seg, isCustom: seg?.recipe != null, segRec};
     }
 
     const readGlobalRecipe = () => {
@@ -4826,19 +5251,89 @@ function setupLoraDeck(node) {
 
     const readRecipe = () => {
         const ctx = getLoraPackCtx();
-        if (ctx?.isCustom && ctx.segRec) return structuredClone(ctx.segRec);
+        if (ctx?.isCustom) {
+            if (!ctx.segRec) throw Error("本段配方无效，请切换配方或恢复全局。");
+            return structuredClone(ctx.segRec);
+        }
         return readGlobalRecipe();
     };
 
     let currentViewSig = null, library = [], cachedLoras = null, lastIssues = new Map(), dialog = null, dirty = false;
-    let activeDragCount = 0;
+    let activeDragCount = 0, importTarget = null, mixerRecipe = null, shelfRequest = 0;
+    const latestByScope = new Map();
+    const dirtyScopes = new Set();
+    const scopeKey = ctx => ctx?.isCustom ? "seg:" + ctx.seg.id : "global";
+
+    function captureTarget() {
+        const ctx = getLoraPackCtx();
+        const target = {
+            key: scopeKey(ctx),
+            packNode: ctx?.isCustom ? ctx.pNode : null,
+            packEpoch: ctx?.isCustom ? packEditState(ctx.pNode) : null,
+            id: ctx?.isCustom ? ctx.seg.id : null,
+            before: ctx?.isCustom ? JSON.stringify(ctx.seg.recipe) : String(rw?.value ?? ""),
+        };
+        latestByScope.set(target.key, target);
+        return target;
+    }
+
+    function latestTarget(target) {
+        return target && latestByScope.get(target.key) === target;
+    }
+
+    function canEditMixer(rec) {
+        if (mixerRecipe === rec && currentViewSig === computeViewSig()) return true;
+        syncFromWidget();
+        return false;
+    }
+
+    function markDirtyScope(key, value) {
+        if (value) dirtyScopes.add(key);
+        else dirtyScopes.delete(key);
+    }
+
+    // Responses may arrive after changing, deleting or reordering a segment.
+    // Resolve the original scope in the latest pack, never the newly selected one.
+    function writeChecked(target, rec, markDirty) {
+        if (!latestTarget(target)) return false;
+        const ctx = getLoraPackCtx();
+        const active = target.key === scopeKey(ctx);
+        if (target.packNode) {
+            const matches = ctx?.pNode === target.packNode && packEdits.get(target.packNode) === target.packEpoch
+                ? ctx.pack.segments.filter(s => s.id === target.id) : [];
+            if (!target.id || matches.length !== 1 || JSON.stringify(matches[0].recipe) !== target.before) {
+                latestByScope.delete(target.key);
+                setStatus("目标段或配方已更改，已忽略过期结果。", true);
+                return false;
+            }
+            if (!active) {
+                matches[0].recipe = structuredClone(rec);
+                delete matches[0].lora_hint;
+                writePackToNode(target.packNode, ctx.pack);
+            }
+        } else {
+            if (String(rw?.value ?? "") !== target.before) {
+                latestByScope.delete(target.key);
+                setStatus("目标段或配方已更改，已忽略过期结果。", true);
+                return false;
+            }
+            if (!active) {
+                setWidgetValue(node, rw, JSON.stringify(rec));
+                findDeckNode(node)?.bcSyncUI?.();
+            }
+        }
+        if (active) persistActiveRecipe(rec, markDirty);
+        else markDirtyScope(target.key, markDirty);
+        target.before = JSON.stringify(rec);
+        return active;
+    }
 
     function computeViewSig() {
         const ctx = getLoraPackCtx();
         const gRaw = String(rw?.value ?? "");
         if (!ctx) return "G|" + gRaw;
         const sRaw = ctx.isCustom ? JSON.stringify(ctx.seg.recipe) : "";
-        return `P|${ctx.pack.segments.length}|${ctx.idx}|${ctx.seg?.title || ""}|${ctx.isCustom ? 1 : 0}|${ctx.seg?.lora_hint || ""}|${ctx.isCustom ? sRaw : gRaw}`;
+        return `P|${ctx.pack.segments.length}|${ctx.idx}|${ctx.seg?.id || ""}|${ctx.seg?.title || ""}|${ctx.isCustom ? 1 : 0}|${ctx.seg?.lora_hint || ""}|${ctx.isCustom ? sRaw : gRaw}`;
     }
 
     function stepSegment(delta) {
@@ -4855,6 +5350,7 @@ function setupLoraDeck(node) {
         let baseRec;
         try { baseRec = readGlobalRecipe(); }
         catch (e) { setStatus(e.message, true); return; }
+        latestByScope.delete("seg:" + ctx.seg.id);
         ctx.seg.recipe = structuredClone(baseRec);
         delete ctx.seg.lora_hint;
         currentViewSig = null;
@@ -4865,6 +5361,8 @@ function setupLoraDeck(node) {
     function resetSegmentToGlobal() {
         const ctx = getLoraPackCtx();
         if (!ctx) return;
+        latestByScope.delete("seg:" + ctx.seg.id);
+        dirtyScopes.delete("seg:" + ctx.seg.id);
         delete ctx.seg.recipe;
         delete ctx.seg.lora_hint;
         currentViewSig = null;
@@ -4930,11 +5428,13 @@ function setupLoraDeck(node) {
             currentViewSig = computeViewSig();
             findDeckNode(node)?.bcSyncUI?.();
         }
+        markDirtyScope(scopeKey(ctx), markDirty);
         dirty = markDirty;
         updateDirtyVisual();
     }
 
     function commitLocal(rec, markDirty = true) {
+        latestByScope.delete(scopeKey(getLoraPackCtx()));
         persistActiveRecipe(rec, markDirty);
         scheduleInspect(rec, currentViewSig);
     }
@@ -4946,20 +5446,23 @@ function setupLoraDeck(node) {
 
     async function handlePickRow(rowIdx) {
         try {
-            const opts = await ensureLoras();
             const rec = readRecipe();
+            const target = captureTarget();
+            const opts = await ensureLoras();
+            if (!latestTarget(target)) return;
             const prev = rowIdx >= 0 ? rec.rows[rowIdx] : null;
             openLoraPicker(opts, prev?.file || "", async pickedPath => {
                 try {
+                    if (!latestTarget(target)) return;
                     setStatus("正在校验 LoRA 指纹…");
                     const draft = structuredClone(rec);
                     const newRow = {local: pickedPath, a: prev?.a ?? 0.6, b: prev?.b ?? 0};
                     if (rowIdx < 0) draft.rows.push(newRow);
                     else draft.rows[rowIdx] = newRow;
                     const report = await endpoint("inspect", draft);
-                    applyReport(report, "已更新：" + shortName(pickedPath), true);
+                    applyReport(target, report, "已更新：" + shortName(pickedPath), true);
                 } catch (e) {
-                    setStatus("替换失败: " + e.message, true);
+                    if (latestTarget(target)) setStatus("替换失败: " + e.message, true);
                 }
             });
         } catch (e) {
@@ -4976,26 +5479,31 @@ function setupLoraDeck(node) {
             const trimmed = askName.trim().slice(0, 80);
             if (!trimmed) { setStatus("配方名称不能为空", true); return; }
             rec.name = trimmed;
+            const target = captureTarget();
             setStatus("正在保存…");
             const book = await loadShelf();
             const existing = book.items.find(x => x.recipe.name.toLowerCase() === rec.name.toLowerCase());
             await writeShelf(book, existing?.id || null, rec);
-            persistActiveRecipe(rec, false);
-            renderScopeBar();
-            renderMixer(rec);
+            const active = writeChecked(target, rec, false);
+            if (active) {
+                renderScopeBar();
+                renderMixer(rec);
+            }
             await quickSync();
-            setStatus(`已保存「${rec.name}」到配方书架` + (ctx?.isCustom ? `（已绑定段 ${String(ctx.idx + 1).padStart(2, "0")}）` : ""));
+            if (active && latestTarget(target)) setStatus(`已保存「${rec.name}」到配方书架` + (ctx?.isCustom ? `（已绑定段 ${String(ctx.idx + 1).padStart(2, "0")}）` : ""));
         } catch (e) {
             setStatus("保存失败: " + e.message, true);
         }
     }
 
-    function applyReport(report, msg, markDirty = false) {
+    function applyReport(target, report, msg, markDirty = false) {
+        if (!latestTarget(target)) return;
+        const recipe = cleanRecipe(report.recipe);
+        if (!writeChecked(target, recipe, markDirty)) return;
         lastIssues.clear();
-        report.recipe.rows.forEach((r, i) => { if (report.issues[i]) lastIssues.set(rowKey(r), report.issues[i]); });
-        persistActiveRecipe(report.recipe, markDirty);
+        recipe.rows.forEach((r, i) => { if (report.issues?.[i]) lastIssues.set(rowKey(r), report.issues[i]); });
         renderScopeBar();
-        renderMixer(report.recipe);
+        renderMixer(recipe);
         markQuick();
         if (msg) {
             const ctx = getLoraPackCtx();
@@ -5015,7 +5523,7 @@ function setupLoraDeck(node) {
                 const report = await endpoint("inspect", rec);
                 if (snapSig !== computeViewSig()) return;
                 lastIssues.clear();
-                report.recipe.rows.forEach((r, i) => { if (report.issues[i]) lastIssues.set(rowKey(r), report.issues[i]); });
+                report.recipe.rows.forEach((r, i) => { if (report.issues?.[i]) lastIssues.set(rowKey(r), report.issues[i]); });
                 if (activeDragCount === 0) renderMixer(report.recipe);
                 else updateHealthPill(report.recipe);
             } catch (e) {
@@ -5044,6 +5552,7 @@ function setupLoraDeck(node) {
         }
 
         function applyWeight(nextVal) {
+            if (!canEditMixer(rec)) return;
             row[side] = Number.isFinite(nextVal) ? Number(nextVal.toFixed(3)) : 0;
             paint();
             const isActive = !!(row.a || row.b);
@@ -5083,7 +5592,7 @@ function setupLoraDeck(node) {
 
         fader.addEventListener("dblclick", e => {
             e.stopPropagation();
-            dragging = false;
+            stopDrag();
             const nv = localizedPrompt(`输入「${shortName(row.file)}」${isB ? "二采" : "一采"}精确权重（-100 ~ 100）：`, String(row[side] ?? 0));
             if (nv != null && nv.trim() !== "" && !Number.isNaN(Number(nv))) {
                 applyWeight(Math.max(-100, Math.min(100, Number(nv))));
@@ -5116,6 +5625,7 @@ function setupLoraDeck(node) {
     }
 
     function renderMixer(rec) {
+        mixerRecipe = rec;
         recTitle.textContent = rec.name;
         listWrap.replaceChildren();
         if (!rec.rows.length) {
@@ -5129,6 +5639,7 @@ function setupLoraDeck(node) {
             const line = el("div", listWrap, "ap-fader-row" + (!on ? " muted" : "") + (issue && on ? " missing" : ""));
 
             const sw = btn(line, "", () => {
+                if (!canEditMixer(rec)) return;
                 const scopeCtx = getLoraPackCtx();
                 const scopePrefix = scopeCtx?.isCustom ? ("seg:" + (scopeCtx.seg?.id || scopeCtx.idx) + "|") : "global|";
                 const k = scopePrefix + rowKey(row);
@@ -5145,7 +5656,7 @@ function setupLoraDeck(node) {
             }, "ap-big-switch" + (on ? " on" : ""));
             sw.title = on ? "关闭此 LoRA（保留原权重）" : "启用此 LoRA";
 
-            const mBtn = btn(line, "", () => handlePickRow(j), "ap-mixer-model");
+            const mBtn = btn(line, "", () => { if (canEditMixer(rec)) handlePickRow(j); }, "ap-mixer-model");
             el("span", mBtn, "mname", (issue ? issue + " · " : "") + shortName(row.file));
             el("span", mBtn, "mfile", row.file);
             mBtn.title = (issue ? issue + " · 点击替换 · " : "点击替换模型 · ") + row.file;
@@ -5155,6 +5666,11 @@ function setupLoraDeck(node) {
 
             if (showDeleteBtns) {
                 const delBtn = action(line, "trash", "", () => {
+                    if (!canEditMixer(rec)) return;
+                    if (rec.rows.length <= 1) {
+                        setStatus("至少保留一行 LoRA，如需停用请关闭开关。", true);
+                        return;
+                    }
                     rec.rows.splice(j, 1);
                     commitLocal(rec, true);
                     renderMixer(rec);
@@ -5175,46 +5691,60 @@ function setupLoraDeck(node) {
     }
 
     async function quickSync() {
+        const request = ++shelfRequest;
         try {
-            library = (await loadShelf()).items;
+            const next = (await loadShelf()).items;
+            if (request !== shelfRequest) return;
+            library = next;
             quick.replaceChildren(new Option("切换配方…", ""));
             quick.options[0].disabled = true;
             for (const v of library) quick.add(new Option(v.recipe.name, v.id));
             quick.hidden = library.length === 0;
             markQuick();
         } catch (e) {
+            if (request !== shelfRequest) return;
             quick.hidden = true;
             setStatus(e.message, true);
         }
     }
 
     async function openFullLibrary() {
+        const target = captureTarget();
         const [opts, book, initial] = await Promise.all([ensureLoras(), loadShelf(), endpoint("inspect", readRecipe())]);
-        dialog = editor(initial.recipe, opts, (rec, rep) => applyReport(rep, "已应用「" + rec.name + "」", false), book, () => quickSync(), initial);
+        if (!latestTarget(target)) return;
+        dialog = editor(initial.recipe, opts, (rec, rep) => applyReport(target, rep, "已应用「" + rec.name + "」", false), book, () => quickSync(), initial);
     }
 
     quick.onchange = async () => {
         const sel = library.find(x => x.id === quick.value);
         if (!sel) return;
+        const target = captureTarget();
         try {
             const rep = await endpoint("inspect", sel.recipe);
-            applyReport(rep, "已切换为「" + rep.recipe.name + "」", false);
-        } catch (e) { setStatus(e.message, true); }
+            applyReport(target, rep, "已切换为「" + rep.recipe.name + "」", false);
+        } catch (e) {
+            if (latestTarget(target)) { markQuick(); setStatus(e.message, true); }
+        }
     };
 
     uploadIn.onchange = async () => {
         const f = uploadIn.files?.[0]; uploadIn.value = "";
-        if (!f) return;
+        const target = importTarget || captureTarget();
+        importTarget = null;
+        if (!f || !latestTarget(target)) return;
         try {
             const rep = await importOne(f);
-            applyReport(rep, "已导入「" + rep.recipe.name + "」（点右上角 ⋯ 可存入书架）", true);
-        } catch (e) { setStatus(e.message, true); }
+            applyReport(target, rep, "已导入「" + rep.recipe.name + "」（点右上角 ⋯ 可存入书架）", true);
+        } catch (e) { if (latestTarget(target)) setStatus(e.message, true); }
     };
 
     function syncFromWidget() {
         const nextSig = computeViewSig();
         if (!rw || currentViewSig === nextSig) return;
         currentViewSig = nextSig;
+        dirty = dirtyScopes.has(scopeKey(getLoraPackCtx()));
+        lastIssues.clear();
+        updateDirtyVisual();
         renderScopeBar();
         markQuick();
         try {
@@ -5222,6 +5752,8 @@ function setupLoraDeck(node) {
             renderMixer(rec);
             scheduleInspect(rec, currentViewSig);
         } catch (e) {
+            mixerRecipe = null;
+            listWrap.replaceChildren();
             recTitle.textContent = "配方异常";
             healthPill.className = "ap-pill red";
             healthTxt.textContent = "错误";
@@ -5237,27 +5769,61 @@ function setupLoraDeck(node) {
     syncFromWidget();
     quickSync();
     const oldConf = node.onConfigure;
-    node.onConfigure = function(...a) { const r = oldConf?.apply(this, a); setTimeout(() => { currentViewSig = null; ensureWide(); syncFromWidget(); }, 60); return r; };
+    node.onConfigure = function(...a) {
+        latestByScope.clear();
+        dirtyScopes.clear();
+        importTarget = null;
+        const r = oldConf?.apply(this, a);
+        setTimeout(() => { currentViewSig = null; ensureWide(); syncFromWidget(); }, 60);
+        return r;
+    };
     const oldRem = node.onRemoved;
-    node.onRemoved = function(...a) { clearInterval(timer); clearTimeout(statusTimer); clearTimeout(node._bunnyInspectTimer); dialog?.close(); return oldRem?.apply(this, a); };
+    node.onRemoved = function(...a) {
+        shelfRequest++;
+        latestByScope.clear();
+        clearInterval(timer); clearTimeout(statusTimer); clearTimeout(node._bunnyInspectTimer);
+        dialog?.close();
+        return oldRem?.apply(this, a);
+    };
     node.setSize([1220, 760]);
 }
 
 // ============================================================================
 // 4. TOP-RIGHT: BunnyCombatH3 (Ultra Pure Apple Cinema Monitor + LIVE Preview)
 // ============================================================================
-function syncLastSeedToDeck(monitorNode, baseSeed) {
-    if (baseSeed == null) return;
-    let cur = monitorNode?.type === "BunnyCombatPlayer" ? getLinkedInputNode(monitorNode, "video_path") : monitorNode;
-    if (cur?.type === "BunnyCombatMemoryClean") cur = getLinkedInputNode(cur, "video_path");
-    const h3Node = (cur?.type === "BunnyCombatH3" ? cur : null) || findNodeByType(monitorNode?.graph, "BunnyCombatH3");
-    const rawDeck = getLinkedInputNode(h3Node, "plan");
-    const deck = (rawDeck?.type === "BunnyCombatDeck" ? rawDeck : null) || findNodeByType(monitorNode?.graph, "BunnyCombatDeck");
-    if (deck) {
-        deck.bcLastSeed = baseSeed;
-        deck.bcSyncUI?.();
-        findPackNode(findScriptNode(deck) || deck)?.bcSyncUI?.();
-    }
+function upstreamRenderNode(node) {
+    let cur = node?.type === "BunnyCombatPlayer" ? getRefSourceNode(node, "video_path") : node;
+    if (cur?.type === "BunnyCombatMemoryClean") cur = getRefSourceNode(cur, "video_path");
+    return cur?.type === "BunnyCombatH3" ? cur : null;
+}
+
+function syncRuntimeEngineToDeck(monitorNode, engine) {
+    if (!engine) return;
+    const deck = getRefSourceNode(upstreamRenderNode(monitorNode), "plan");
+    if (deck?.type !== "BunnyCombatDeck") return;
+    deck.bcRuntimeEngine = engine;
+    deck.bcSyncUI?.();
+    deckPackNode(deck)?.bcSyncUI?.();
+}
+
+function syncLastSeedToDeck(monitorNode, event) {
+    const status = event?.status;
+    const engine = status?.engine;
+    const base = status?.lock_seed ?? engine?.lock_seed ?? engine?.effective_base_seed;
+    if (!event?.final || !Number.isSafeInteger(base)) return;
+    const deck = getRefSourceNode(upstreamRenderNode(monitorNode), "plan");
+    if (deck?.type !== "BunnyCombatDeck") return;
+    const packNode = deckPackNode(deck);
+    deck.bcLastSeed = base;
+    deck.bcLastRun = {
+        packNode,
+        packEpoch: packNode ? packEditState(packNode) : null,
+        rangeOnly: !!event.range_only,
+        seeds: {...(status.actual_seeds || event.actual_seeds)},
+        ids: {...(status.actual_seed_ids || event.actual_seed_ids)},
+    };
+    deck.bcSyncUI?.();
+    packNode?.bcSyncUI?.();
 }
 
 function panel(node, isStandalonePlayer = false) {
@@ -5289,11 +5855,78 @@ function panel(node, isStandalonePlayer = false) {
     monPurgeBtn.style.cssText = "height:34px !important;padding:0 13px !important;border-radius:999px !important;font-size:12.5px !important;font-weight:750 !important;";
     monPurgeBtn.title = "立即清理 GPU 显存与系统内存";
 
+    // Completed files remain accessible even after the next queued job starts
+    // or the server is restarted. No change to active generation or its files.
+    const historyRow = el("div", wrap, "ap-row");
+    const historySelect = el("select", historyRow, "ap-grow");
+    historySelect.title = "历史成片";
+    historySelect.append(new Option("点击刷新成片库", ""));
+    const historyStatus = el("span", historyRow, "ap-note", "");
+    let historyFilms = [], filmsRequest = 0;
+    let selectedHistory = null;
+    const filmKey = film => JSON.stringify([film.final?.subfolder || film.run, film.final?.filename]);
+    const reloadFilms = async () => {
+        const request = ++filmsRequest;
+        historyStatus.textContent = "读取中…";
+        try {
+            let films = [];
+            const response = await api.fetchApi("/bunny-combat/v1/films", {cache:"no-store"});
+            if (request !== filmsRequest) return;
+            if (response.ok) {
+                films = (await response.json()).films || [];
+            } else {
+                // Works with the previous backend while jobs are still running.
+                const h = await api.fetchApi("/history?max_items=100", {cache:"no-store"});
+                if (!h.ok) throw new Error("HTTP " + h.status);
+                const seen = new Set();
+                for (const job of Object.values(await h.json()).reverse()) {
+                    for (const o of Object.values(job.outputs || {})) {
+                        const event = o?.bunny?.[0];
+                        if (!event?.final || !event?.status) continue;
+                        const run = event.final.subfolder;
+                        if (seen.has(run)) continue;
+                        seen.add(run);
+                        films.push({...event, run:run.split("/").pop()});
+                    }
+                }
+            }
+            if (request !== filmsRequest) return;
+            if (!Array.isArray(films)) throw Error("读取失败");
+            films = films.filter(f => f?.final && f?.status);
+            historyFilms = films;
+            historySelect.replaceChildren(new Option("选择已完成视频", ""));
+            for (let i = 0; i < films.length; i++) {
+                const f = films[i];
+                const seconds = (Number(f.status?.total || 0) / 24).toFixed(2);
+                historySelect.append(new Option(f.run + " · " + seconds + "s" + (f.range_only ? " · 范围" : ""), String(i)));
+            }
+            const selectedIndex = films.findIndex(f => filmKey(f) === selectedHistory);
+            historySelect.value = selectedIndex < 0 ? "" : String(selectedIndex);
+            if (selectedIndex < 0) selectedHistory = null;
+            historyStatus.textContent = films.length + " 部";
+        } catch (e) {
+            if (request !== filmsRequest) return;
+            historyStatus.textContent = "读取失败";
+            console.warn("BUNNY completed films", e);
+        }
+    };
+    const historyBtn = el("button", historyRow, "ap-big-btn", "刷新成片库");
+    historyBtn.type = "button";
+    historyBtn.onclick = reloadFilms;
+    historySelect.onchange = () => {
+        if (historySelect.value === "") { selectedHistory = null; return; }
+        const event = historyFilms[Number(historySelect.value)];
+        if (event?.final && event?.status) {
+            selectedHistory = filmKey(event);
+            update(event, true);
+        }
+    };
+
     const progTrack = el("div", wrap, "ap-prog-track");
     const progFill = el("div", progTrack, "ap-prog-fill");
 
     const urls = {current: null, cumulative: null, final: null};
-    let activeTab = "final";
+    let activeTab = "final", currentFolder = null, masterUrl = null;
     let liveBlobUrl = null;
     let stepInfo = {value: 0, max: 0};
 
@@ -5320,9 +5953,23 @@ function panel(node, isStandalonePlayer = false) {
     picker.hidden = true;
     picker.title = "切换单段";
 
+    let comparing = false;
+    const comparePanes = new Map();
+    if (isStandalonePlayer) {
+        const toggle = btn(tabRow, "三联对比", () => {
+            comparing = !comparing;
+            toggle.setAttribute("aria-pressed", String(comparing));
+            toggle.classList.toggle("ap-primary", comparing);
+            toggle.textContent = comparing ? "返回单窗" : "三联对比";
+            selectTab(activeTab);
+        }, "ap-compare-toggle");
+        toggle.setAttribute("aria-pressed", "false");
+        toggle.title = "并排查看单段、累计和成片。用上方标签选择要下载的视频。";
+    }
+
     el("span", tabRow, "ap-grow");
     const dlBtn = action(tabRow, "download", "下载 MP4", () => {
-        const src = urls[activeTab] || urls.final || urls.current;
+        const src = activeTab === "live" ? urls.final || urls.current : urls[activeTab];
         if (!src) return;
         const a = document.createElement("a");
         a.href = src;
@@ -5332,6 +5979,15 @@ function panel(node, isStandalonePlayer = false) {
     dlBtn.style.height = "48px";
     dlBtn.disabled = true;
 
+    const masterBtn = action(tabRow, "download", "下载母版", () => {
+        if (!masterUrl) return;
+        const a = document.createElement("a");
+        a.href = masterUrl;
+        a.download = "BUNNY_MASTER_" + Date.now() + ".mkv";
+        a.click();
+    }, "ap-big-btn", "下载本次成片的无损 MKV 母版（FFV1 + PCM）");
+    masterBtn.style.height = "48px";
+    masterBtn.hidden = true;
     const singleStage = el("div", singleWrap, "ap-cinema-stage");
     const mainVideo = el("video", singleStage);
     mainVideo.controls = false;
@@ -5353,6 +6009,61 @@ function panel(node, isStandalonePlayer = false) {
     const emptyHolder = el("div", singleStage, "ap-cinema-empty");
     icon(emptyHolder, "film", 36);
     const emptyNote = el("span", emptyHolder, "ap-note", "等待成片");
+
+    const compareGrid = isStandalonePlayer ? el("div", singleWrap, "ap-triple-grid ap-compare-grid") : null;
+    if (compareGrid) {
+        compareGrid.hidden = true;
+        for (const [kind, label] of tabDefs) {
+            const pane = el("div", compareGrid, "ap-triple-cell ap-compare-pane");
+            pane.setAttribute("data-kind", kind);
+            const caption = el("span", pane, "ap-kicker", label);
+            const video = el("video", pane);
+            video.setAttribute("aria-label", label);
+            video.controls = video.playsInline = true;
+            video.defaultMuted = video.muted = true;
+            video.autoplay = false;
+            video.preload = "metadata";
+            video.hidden = true;
+            const note = el("span", pane, "ap-note ap-compare-empty", "等待成片");
+            video.addEventListener("error", () => {
+                if (!video.error || !video.hasAttribute("src")) return;
+                video.hidden = true;
+                note.textContent = "视频暂不可用";
+                note.hidden = false;
+            });
+            comparePanes.set(kind, {pane, caption, video, note});
+        }
+    }
+
+    // Only the visible layout owns media sources. Switching download tabs
+    // leaves the playback position of each unchanged comparison pane intact.
+    function syncComparison() {
+        if (!compareGrid) return;
+        singleStage.hidden = comparing;
+        compareGrid.hidden = !comparing;
+        for (const [kind, {pane, video, note}] of comparePanes) {
+            pane.classList.toggle("active", activeTab === kind);
+            const url = comparing ? urls[kind] : null;
+            if ((video.getAttribute("src") || null) === url) continue;
+            video.pause();
+            video.muted = true;
+            video.hidden = !url;
+            note.hidden = !!url;
+            note.textContent = "等待成片";
+            if (url) video.setAttribute("src", url);
+            else video.removeAttribute("src");
+            video.load();
+        }
+    }
+
+    function setFinalLabel(label) {
+        if (tabs.final?.lastElementChild) tabs.final.lastElementChild.textContent = label;
+        const finalPane = comparePanes.get("final");
+        if (finalPane) {
+            finalPane.caption.textContent = label;
+            finalPane.video.setAttribute("aria-label", label);
+        }
+    }
 
     const telemetry = el("div", wrap, "ap-note ap-num", "");
     telemetry.hidden = true;
@@ -5414,7 +6125,7 @@ function panel(node, isStandalonePlayer = false) {
             t.classList.toggle("active", key === k);
             t.classList.toggle("blue", key === k);
         }
-        picker.hidden = k !== "current" || picker.options.length === 0;
+        picker.hidden = (!comparing && k !== "current") || picker.options.length === 0;
         if (k === "live") {
             mainVideo.pause();
             mainVideo.controls = false;
@@ -5430,13 +6141,14 @@ function panel(node, isStandalonePlayer = false) {
         liveImg.style.display = "none";
         livePill.style.display = "none";
         const src = urls[k];
-        setSrc(mainVideo, src);
+        setSrc(mainVideo, comparing ? null : src);
+        syncComparison();
         dlBtn.disabled = !src;
     }
 
     picker.onchange = () => {
         urls.current = picker.value || null;
-        if (activeTab === "current") selectTab("current");
+        if (comparing || activeTab === "current") selectTab("current");
     };
 
     function clearLiveFrame() {
@@ -5447,13 +6159,19 @@ function panel(node, isStandalonePlayer = false) {
     }
 
     function clearAll() {
+        currentFolder = masterUrl = null;
+        masterBtn.hidden = true;
+        telemetry.textContent = "";
+        telemetry.hidden = true;
+        liveImg.style.display = "none";
         picker.replaceChildren(); picker.hidden = true;
-        if (tabs.final?.lastElementChild) tabs.final.lastElementChild.textContent = "最终成片";
+        setFinalLabel("最终成片");
         clearLiveFrame();
         for (const k of Object.keys(urls)) {
             urls[k] = null; tabs[k]?.classList.remove("has-video");
         }
         setSrc(mainVideo, null);
+        syncComparison();
         singleStage.classList.remove("has-src");
         dlBtn.disabled = true;
         progFill.style.width = "0%";
@@ -5489,42 +6207,64 @@ function panel(node, isStandalonePlayer = false) {
         if (stepInfo.max > 0) livePillTxt.textContent = "LIVE · 实时采样第 " + stepInfo.value + " / " + stepInfo.max + " 步";
     };
 
-    const update = d => {
+    const update = (d, historical = false) => {
+        if (!historical && selectedHistory !== null) {
+            selectedHistory = null;
+            historySelect.value = "";
+            clearAll();
+        }
         if (d.reset) {
+            if (!historical) syncRuntimeEngineToDeck(node, d.engine);
             clearAll();
             statusBadge.className = "ap-pill amber";
             statusText.textContent = "开始渲染";
             headTitle.textContent = d.count ? "共 " + d.count + " 段 · 准备生成" : "任务已启动";
-            if (d.base_seed != null) syncLastSeedToDeck(node, d.base_seed);
             return;
         }
         const s = d.status;
         if (!s) return;
-        if (s.engine?.base_seed != null) syncLastSeedToDeck(node, s.engine.base_seed);
+        const folder = d.final?.subfolder ?? d.current?.subfolder ?? d.cumulative?.subfolder;
+        if (historical || (folder != null && currentFolder != null && folder !== currentFolder)) clearAll();
+        if (folder != null) currentFolder = folder;
+        if (!historical) {
+            syncRuntimeEngineToDeck(node, s.engine);
+            if (d.final) syncLastSeedToDeck(node, d);
+        }
 
         const pct = d.final ? 100 : Math.min(99, Math.round(((s.position - (d.current ? 0 : 0.6)) / Math.max(1, s.count)) * 100));
         progFill.style.width = pct + "%";
 
         statusBadge.className = "ap-pill " + (d.final ? "green" : "amber");
         statusText.textContent = d.final ? (d.range_only ? "所选范围完成（未重拼）" : "全部完成") : (s.reused ? "缓存复用 " : "渲染中 ") + s.position + "/" + s.count;
-        if (d.final && tabs.final?.lastElementChild) tabs.final.lastElementChild.textContent = d.range_only ? "范围成片" : "最终成片";
+        if (d.final) setFinalLabel(d.range_only ? "范围成片" : "最终成片");
 
         const cleanFree = s.cleanup?.vram_free_gb != null ? ` · 🧹已清显存(余${s.cleanup.vram_free_gb}G)` : "";
         headTitle.textContent =
-            "第 " + s.shot + " 段 · " + s.size.join("×") + " · " + s.join + (s.context ? " " + s.context + "帧" : "") +
-            (s.total ? " · 累计 " + (s.total / 24).toFixed(2) + "s" : "") +
+            "第 " + s.shot + " 段 · " + (s.size || []).join("×") + (s.join ? " · " + s.join : "") + (s.context ? " " + s.context + "帧" : "") +
+            (s.total ? (d.final ? " · 成片 " : " · 累计 ") + (s.total / 24).toFixed(2) + "s" : "") +
+            (d.final && s.generated_total != null && s.generated_total !== s.total ? " · 本次生成 " + (s.generated_total / 24).toFixed(2) + "s" : "") +
             (s.hits ? " · 复用 " + s.hits + " 段" : "") + cleanFree;
+        headTitle.title = headTitle.textContent;
 
         if (s.engine) {
             const e = s.engine;
-            const solTxt = s.reused ? "复用" : !e.requested ? "关" : !e.active ? "未装" : e.calls != null ? e.calls + "次" : "开";
-            const memTxt = s.rss_MB ? " · VRAM " + (s.cuda_peak_MB / 1024).toFixed(1) + "G" : "";
+            const fallback = solFallbackText(e);
+            const solTxt = fallback ? "回退" : s.reused ? "复用" : !e.requested ? "关" : !e.active ? "未装" : e.calls != null ? e.calls + "次" : "开";
+            const memTxt = s.cuda_peak_MB != null ? " · PyTorch " + (s.cuda_peak_MB / 1024).toFixed(1) + "G" : "";
             const timeTxt = s.elapsed != null ? " · " + s.elapsed + "s" : "";
-            telemetry.textContent = "Seed " + e.base_seed + " · SOL " + solTxt + memTxt + timeTxt;
+            const shotSeed = s.seed ?? s.actual_seeds?.[s.shot] ?? d.actual_seeds?.[s.shot];
+            const seedTxt = "基准 " + (e.base_seed ?? "—") + " · 本段种子 " + (shotSeed ?? "—");
+            const stepTxt = Array.isArray(e.sampling_steps) ? " · " + e.sampling_steps.join("+") : "";
+            telemetry.textContent = seedTxt + " · SOL " + solTxt + stepTxt + memTxt + timeTxt;
+            telemetry.title = fallback;
             telemetry.hidden = false;
         }
 
         const toUrl = p => api.apiURL("/view?" + new URLSearchParams(p).toString());
+        if (d.final) {
+            masterUrl = d.master?.filename ? toUrl(d.master) : null;
+            masterBtn.hidden = !masterUrl;
+        }
         if (Array.isArray(d.all_shots) && d.all_shots.length) {
             picker.replaceChildren();
             const focusShot = Number(d.rerolled_shot || s.shot || 0);
@@ -5534,6 +6274,7 @@ function panel(node, isStandalonePlayer = false) {
                 if (Number(item.shot) === focusShot) selIdx = idx;
             });
             picker.selectedIndex = selIdx;
+            d = {...d, current: d.all_shots[selIdx].file};
         } else if (d.current) {
             const first = s.shot - s.position + 1;
             if (picker.options.length > s.position || (picker.options.length && !picker.options[0].value.includes(encodeURIComponent(d.current.subfolder)))) {
@@ -5552,27 +6293,32 @@ function panel(node, isStandalonePlayer = false) {
                 tabs[k].classList.add("has-video");
             }
         }
+        if (isStandalonePlayer && d.final && !historical && !historyFilms.some(f => f.final?.subfolder === d.final.subfolder)) reloadFilms();
         if (d.rerolled_shot && d.current) {
-            statusText.textContent = d.range_only ? "范围重抽完成（无匹配历史）" : `第 ${d.rerolled_shot} 段重抽完成`;
-            selectTab("current");
+            const span = d.actual_range || [d.rerolled_shot, d.rerolled_shot];
+            const label = span[0] === span[1] ? `${span[0]}` : `${span[0]}–${span[1]}`;
+            statusText.textContent = d.range_only ? `第 ${label} 段重抽完成（未重拼）` : `第 ${label} 段重抽完成`;
+            selectTab(historical ? "final" : "current");
         } else if (d.final) {
             selectTab("final");
         } else if (d.current) {
             selectTab("current");
         } else if (d.cumulative && activeTab === "cumulative") {
             selectTab("cumulative");
+        } else if (d.cumulative && comparing) {
+            syncComparison();
         }
     };
 
     elements.set(node, update);
+    if (isStandalonePlayer) reloadFilms();
     const receive = ({detail: d}) => {
         if (String(node.id) === String(d.node)) {
             update(d);
             return;
         }
         if (isStandalonePlayer) {
-            const linked = getLinkedInputNode(node, "video_path");
-            const upstream = (linked?.type === "BunnyCombatH3" ? linked : null) || findNodeByType(node.graph, "BunnyCombatH3");
+            const upstream = upstreamRenderNode(node);
             if (upstream && String(upstream.id) === String(d.node)) update(d);
         }
     };
@@ -5606,6 +6352,7 @@ function panel(node, isStandalonePlayer = false) {
         api.removeEventListener("b_preview", onPreview);
         api.removeEventListener("b_preview_with_metadata", onPreviewMeta);
         api.removeEventListener("progress", onProgress);
+        filmsRequest++;
         clearAll();
         elements.delete(node);
         return old?.apply(this, a);
@@ -5622,7 +6369,9 @@ function repairCombatGraph(graph) {
     _bunnyConfigSafetyTimer = setTimeout(() => { _bunnyConfiguringDepth = 0; }, 1200);
     _savedRefNodeSnap.clear();
     if (Array.isArray(graph?.nodes)) {
+        const managed = managedRefIdsBeforeConfigure(graph);
         for (const n of graph.nodes) {
+            if (!n || !managed.has(String(n.id))) continue;
             if (n && (n.type === "LoadImage" || n.type === "LoadAudio")) {
                 const rawVal = Array.isArray(n.widgets_values) ? n.widgets_values[0] : "";
                 const savedVal = isValidRefAssetValue(rawVal) ? String(rawVal).trim() : "";
@@ -5642,6 +6391,17 @@ function repairCombatGraph(graph) {
         if (named && !named.seed_mode && modes.includes(values[5])) named.seed_mode = values[5];
         if (!String(values[4] ?? "").trim() && named?.recipe) values[4] = named.recipe;
         if (values.length === 8) values.push("5", 5.0, "");
+        const isQuality = v => EXPORT_QUALITIES.some(q => q[0] === v);
+        const isProfile = v => v === "basic" || v === "advanced";
+        const priorProfile = isProfile(values[12]) ? values[12]
+            : isProfile(values[11]) ? values[11]
+            : isProfile(named?.sampling_profile) ? named.sampling_profile : "basic";
+        if (!isQuality(values[11])) values[11] = isQuality(named?.export_quality) ? named.export_quality : EXPORT_QUALITIES[0][0];
+        values[12] = priorProfile;
+        if (named) {
+            named.export_quality = values[11];
+            named.sampling_profile = values[12];
+        }
         try { cleanRecipe(JSON.parse(values[4])); } catch { continue; }
         if (!Array.isArray(n.inputs)) continue;
         const slot = n.inputs.findIndex(x => x.name === "recipe" && x.link != null);
@@ -5678,6 +6438,15 @@ app.registerExtension({
         // Auto-upgrade legacy single-deck canvas (e.g. restored from browser localStorage) to V2.5 split layout without losing refs/params!
         const g = app.graph;
         if (!g?._nodes) return;
+        // Keep the linked TAEH3 panel visible at the template's overview zoom.
+        // Standalone KJ preview nodes retain their own visibility settings.
+        for (const core of g._nodes) {
+            if (core?.type !== "BunnyCombatH3") continue;
+            const preview = getRefSourceNode(core, "model");
+            if (preview?.type !== "ModelPreviewOverrideKJ") continue;
+            const widget = preview.widgets?.find(w => w.name === "preview" && w.type === "kj_preview");
+            if (widget?.options && !Object.isFrozen(widget.options)) widget.options.hideOnZoom = false;
+        }
         const decks = g._nodes.filter(n => n?.type === "BunnyCombatDeck");
         if (decks.length !== 1) return;
         const deck = decks[0];

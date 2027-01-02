@@ -1,7 +1,7 @@
-"""BUNNY Combat V3.5.1 | local H3 sequence runner, 24 fps; SafeReroll."""
+"""BUNNY Combat V3.5.4 | local H3 sequence runner, 24 fps; SafeReroll + Native SOL."""
 from pathlib import Path
 import ctypes, io, math, re, os, gc, shutil, subprocess, time, uuid, json, logging, zipfile
-import hashlib, secrets, sys, asyncio
+import hashlib, secrets, asyncio, inspect
 from importlib.metadata import version as pkg_version
 from aiohttp import web
 import torch
@@ -10,6 +10,7 @@ import folder_paths, nodes, comfy.samplers, comfy.model_management as mm
 from comfy_extras import nodes_minimax_h3 as h3, nodes_custom_sampler as cs, nodes_audio
 from server import PromptServer
 from safetensors.torch import save_file, load_file
+from . import quality
 from .recipe import DEFAULT, validate, resolve, disk_library
 
 WEB_DIRECTORY = "./web"
@@ -18,11 +19,26 @@ CONTEXT_CHOICES = ["5", "22", "39", "56"]
 SEED_MODES = ["固定 Fixed", "随机 Random"]
 
 
-def schedule():
-    return (
-        torch.tensor([1, .993, .976, .945, .895, .819, .713, .57], dtype=torch.float32),
-        torch.tensor([.57, .44, .285, .125, 0], dtype=torch.float32),
-    )
+SAMPLING_PROFILES = ["basic", "advanced"]
+SIGMA_PROFILES = {
+    # Keep the original 7+4 schedule byte-for-byte equivalent.
+    "basic": (
+        (1, .993, .976, .945, .895, .819, .713, .57),
+        (.57, .44, .285, .125, 0),
+    ),
+    # Supplied Acheng workflow: 12 steps er_sde, then 3 steps Euler, no new noise.
+    "advanced": (
+        (1.0, .996, .990, .981, .968, .951, .929, .912, .857, .761, .666, .569, .453),
+        (.453, .32, .16, 0),
+    ),
+}
+
+
+def schedule(profile="basic"):
+    if profile not in SIGMA_PROFILES:
+        raise ValueError("Unknown sampling profile / 未知采样档位: " + str(profile))
+    first, second = SIGMA_PROFILES[profile]
+    return tuple(torch.tensor(values, dtype=torch.float32) for values in (first, second))
 
 
 def slice_audio(a, at, n):
@@ -82,7 +98,7 @@ def assemble(root, destination):
     # Preserve video PTS even when the first AAC packet has a negative timestamp.
     tmp = root / "joining.tmp.mp4"
     run(
-        "-copyts", "-f", "concat", "-safe", "1", "-i", root / "list.ffconcat",
+        "-xerror", "-copyts", "-f", "concat", "-safe", "1", "-i", root / "list.ffconcat",
         "-f", "s16le", "-ar", 48000, "-ac", 2, "-i", root / "track.pcm",
         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
         "-b:a", "256k", "-movflags", "+faststart", tmp,
@@ -90,28 +106,74 @@ def assemble(root, destination):
     publish_mp4(tmp, destination)
 
 
-def mux(root, i, images, sound, total, progress=True, crf=16):
+def _pipe_frames(cmd, batches, transform=None):
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+        try:
+            for batch in batches:
+                nodes.before_node_execution()
+                array = (batch.cpu().clamp(0, 1) * 255).round().byte().contiguous().numpy()
+                if transform is None:
+                    proc.stdin.write(array.tobytes())
+                else:
+                    for frame in array:
+                        proc.stdin.write(transform(frame).tobytes())
+        finally:
+            proc.stdin.close()
+        if proc.wait():
+            raise RuntimeError("FFmpeg 视频编码失败，请检查编码器和输出盘剩余空间。")
+
+
+def _assemble_master(root, final):
+    """Copy original RGB and PCM streams only after successful movie assembly."""
+    shots = sorted(root.glob("shot_[0-9][0-9][0-9][0-9].mp4"))
+    sources = [p.with_suffix(".master.mkv") for p in shots]
+    if not sources or any(p.is_symlink() or not p.is_file() or not p.stat().st_size for p in sources):
+        raise RuntimeError("无损母版有缺段，请重新生成相关片段。")
+    dest = final.with_suffix(".master.mkv")
+    if len(sources) == 1:
+        link_file(sources[0], dest)
+        return dest
+    listing = root / "master.ffconcat"
+    tmp = root / "joining.master.tmp.mkv"
+    # Use the PCM sample counts to avoid cumulative millisecond rounding.
+    with listing.open("w", encoding="ascii") as buf:
+        for shot, src in zip(shots, sources):
+            count = shot.with_suffix(".pcm").stat().st_size // 8000
+            buf.write(f"file '{src.name}'\nduration {count / FPS:.9f}\n")
+    try:
+        run("-xerror","-f","concat","-safe","1","-i",listing,"-map","0:v:0","-map","0:a:0","-c","copy",tmp)
+        publish_mp4(tmp, dest)
+    finally:
+        listing.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
+    return dest
+
+
+def mux(root, i, images, sound, total, progress=True, crf=12):
     n, h, w, _ = images.shape
+    if n <= 0 or len(sound) != n * 8000:
+        raise ValueError("分段音画帧数不一致，停止封装。")
     part = root / f"shot_{i:04d}.mp4"
     tmp = root / "encoding.tmp.mp4"
-    (root / f"shot_{i:04d}.pcm").write_bytes(sound)
+    pcm_path = part.with_suffix(".pcm")
+    pcm_path.write_bytes(sound)
     with (root / "track.pcm").open("ab") as f:
         f.write(sound)
-    aud = ["-f", "s16le", "-ar", 48000, "-ac", 2]
-    enc = ["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]
-    cmd = ff(
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", FPS, "-i", "pipe:0",
-        *aud, "-ss", f"{(total - n) / FPS:.9f}", "-i", root / "track.pcm",
-        "-c:v", "libx264", "-crf", crf, "-preset", "veryfast", "-pix_fmt", "yuv420p", "-bf", 0, *enc, tmp,
-    )
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as p:
-        for batch in images.split(4):
-            nodes.before_node_execution()
-            p.stdin.write((batch.cpu().clamp(0, 1) * 255).round().byte().contiguous().numpy().tobytes())
-        p.stdin.close()
-        if p.wait():
-            raise RuntimeError("ffmpeg 分段编码失败")
-    publish_mp4(tmp, part)
+    inputs = ["-f","rawvideo","-pix_fmt","rgb24","-s",f"{w}x{h}","-r",FPS,"-i","pipe:0",
+              "-f","s16le","-ar",48000,"-ac",2,"-i",pcm_path,"-map","0:v:0","-map","1:a:0"]
+    enc = ["-c:a","aac","-b:a","256k","-movflags","+faststart"]
+    master_tmp = root / "encoding.master.tmp.mkv"
+    try:
+        if crf == 0:
+            cmd = ff(*inputs,"-c:v","ffv1","-level","3","-pix_fmt","bgr0","-c:a","pcm_s16le",master_tmp)
+            _pipe_frames(cmd, images.split(4))
+            publish_mp4(master_tmp, part.with_suffix(".master.mkv"))
+        cmd = ff(*inputs,*quality.encoder_args(crf),*enc,tmp)
+        _pipe_frames(cmd, images.split(4), quality.repair_grid if crf in (0,4) else None)
+        publish_mp4(tmp, part)
+    finally:
+        tmp.unlink(missing_ok=True)
+        master_tmp.unlink(missing_ok=True)
     return publish(root, i, n, part, progress)
 
 
@@ -159,6 +221,10 @@ def _clamp_ref_image(img, max_side=1536):
     """Downscale oversized 4K/8K reference images proportionally so Qwen3VL + VideoVAE never spike OOM."""
     if not isinstance(img, torch.Tensor) or img.ndim != 4:
         return img
+    # MiniMaxH3ReferenceToVideo consumes only the first image per slot.
+    # Avoid allocating a resized batch for e.g. animated input assets.
+    if img.shape[0] > 1:
+        img = img[:1]
     _, h, w, _ = img.shape
     longest = max(h, w)
     if longest <= max_side:
@@ -286,22 +352,26 @@ def schedule_post_run_free():
 
 
 def capability():
-    cls = nodes.NODE_CLASS_MAPPINGS.get("SolAttnMiniMax")
+    # ComfyUI-native Model Sparse Attention (node ID: BlockSparseAttention).
+    # A globally installed CUDA backend alone does not prove this GPU has a SOL kernel.
+    cls = nodes.NODE_CLASS_MAPPINGS.get("BlockSparseAttention")
     try:
         import comfy_kitchen as ck
         v = pkg_version("comfy-kitchen")
-        cuda = ck.list_backends().get("cuda", {})
+        device = mm.get_torch_device()
         ok = bool(
-            cuda.get("available")
-            and not cuda.get("disabled")
-            and "sol_attn" in cuda.get("capabilities", ())
-            and hasattr(ck, "sol_attn")
+            device.type == "cuda"
+            and callable(getattr(ck, "sol_attn", None))
+            and callable(getattr(ck, "sol_attn_chunked", None))
+            and callable(getattr(ck, "sol_attn_is_available", None))
+            and ck.sol_attn_is_available(device)
         )
     except Exception as err:
-        logging.warning("BUNNY comfy-kitchen probe %s", err)
-        v = "—"
+        logging.warning("BUNNY native SOL capability probe %s", err)
+        v = locals().get("v", "—")
         ok = False
-    return dict(kitchen=v, cuda=ok, sol=bool(cls and ok))
+    return dict(kitchen=v, cuda=ok, sol=bool(cls and ok),
+                sol_backend="native" if cls and ok else "unavailable")
 
 
 @PromptServer.instance.routes.get("/bunny-combat/v1/engine")
@@ -326,13 +396,51 @@ async def purge_memory_route(request):
         return web.json_response(dict(error=str(exc)), status=400)
 
 
-def stats_sol():
-    cls = nodes.NODE_CLASS_MAPPINGS.get("SolAttnMiniMax")
-    read = getattr(sys.modules.get(getattr(cls, "__module__", "")), "sol_attn_stats", None)
-    return read() if read else {}
+def _native_sol_lowmem_bridge(forward):
+    # KJ's low-VRAM block forwards hand a single-item list to attention so the
+    # activation can be released early. Native SOL 0.44/0.47 expects a Tensor.
+    # Adapt only the injected sparse callback; the normal dense path is untouched.
+    def compat_forward(*args, **kwargs):
+        attention = kwargs.get("attention")
+        if attention is not None:
+            def tensor_attention(h, *a, **kw):
+                if isinstance(h, list) and len(h) == 1:
+                    h = h.pop()
+                return attention(h, *a, **kw)
+            kwargs["attention"] = tensor_attention
+        return forward(*args, **kwargs)
+    return compat_forward
 
 
-def engine_model(model, low, sol):
+def _sol_block_key(key):
+    return bool(re.fullmatch(r"diffusion_model\.blocks\.\d+\.(?:attn\.)?forward", key))
+
+
+def _sol_forward_accepts_attention(forward):
+    try:
+        params = inspect.signature(forward).parameters
+        arg = params.get("attention")
+        return (arg is not None and arg.kind != inspect.Parameter.POSITIONAL_ONLY) or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        return False
+
+
+def engine_model(model, low, sol, engine=None):
+    # Resolve once before deriving cache keys. A fallback must never be cached as active SOL.
+    report = engine if engine is not None else {}
+    wanted_sol = bool(sol)
+    source_patches = dict(getattr(model, "object_patches", {})) if wanted_sol else {}
+    owned_attention = {key: fn for key, fn in source_patches.items() if _sol_block_key(key)}
+    opts = getattr(model, "model_options", {}).get("transformer_options", {})
+    dit_replaces = (opts.get("patches_replace") or {}).get("dit", {})
+    foreign_blocks = any(isinstance(key, tuple) and key and key[0] == "double_block" for key in dit_replaces)
+    foreign_attention = bool(owned_attention or foreign_blocks or opts.get("optimized_attention_override")
+                             or opts.get("chunked_attention_override"))
+    reason = None
+    if wanted_sol and foreign_attention:
+        reason = "existing_attention_patch"
+
     def apply(name, **kw):
         cls = nodes.NODE_CLASS_MAPPINGS.get(name)
         if not cls:
@@ -344,23 +452,55 @@ def engine_model(model, low, sol):
 
     if low:
         model = apply("MiniMaxLowVRAMAttention", head_chunks=8)
-    # Mathematically lossless token-chunked SwiGLU FFN: eliminates 1.5MP/2.0MP self.fc1 OOM spikes!
+        if wanted_sol:
+            # KJ may overwrite an existing block-forward patch. Restore only foreign entries
+            # actually overwritten; no deletion of the old patch or of unrelated model options.
+            for key, previous in owned_attention.items():
+                if model.object_patches.get(key) is not previous:
+                    model.add_object_patch(key, previous)
+            if not reason:
+                fresh = [(key, forward) for key, forward in model.object_patches.items()
+                         if re.fullmatch(r"diffusion_model\.blocks\.\d+\.forward", key)
+                         and forward is not source_patches.get(key)]
+                # An older KJ wrapper cannot be called with the core attention callback.
+                # Keep the original low-memory path intact and decline SOL instead.
+                if any(not _sol_forward_accepts_attention(forward) for _, forward in fresh):
+                    reason = "legacy_kj_wrapper"
+                else:
+                    for key, forward in fresh:
+                        model.add_object_patch(key, _native_sol_lowmem_bridge(forward))
+
     vram_gb = _total_vram_gb()
     tight_vram = bool(low) or (0.0 < vram_gb <= 28.5)
     if "MiniMaxChunkFeedForward" in nodes.NODE_CLASS_MAPPINGS:
         model = apply("MiniMaxChunkFeedForward", chunks=8 if tight_vram else 4, seq_threshold=2048 if tight_vram else 4096)
-    if sol:
-        model = apply(
-            "SolAttnMiniMax",
-            selection={"selection": "adaptive tau", "tau": 1.3},
-            start_percent=.2,
-            end_percent=.9,
-            min_tokens=12288,
-            sink_conditioning="exact_kv_and_rows",
-            verbose=True,
-        )
+    if wanted_sol and not reason:
+        kw = dict(selection={"selection": "sol-attn", "tau": 1.3}, start_percent=.2,
+                  end_percent=.9, dense_blocks="", min_tokens=12288, extra_tokens=0,
+                  sink_conditioning="exact_kv_and_rows", verbose=True)
+        cls = nodes.NODE_CLASS_MAPPINGS.get("BlockSparseAttention")
+        try:
+            if cls is None:
+                raise TypeError("native node missing")
+            inspect.signature(cls.execute).bind(model=model, **kw)
+        except (TypeError, ValueError) as exc:
+            logging.warning("BUNNY native SOL interface preflight: %s", exc)
+            reason = "native_interface"
+        if not reason:
+            # Do not catch unexpected execution/sampling errors and mislabel them as compatibility.
+            model = apply("BlockSparseAttention", **kw)
+            logging.info("BUNNY native SOL: BlockSparseAttention / sol-attn (actual sparse/dense path in core logs)")
+    if wanted_sol and reason:
+        messages = {
+            "existing_attention_patch": "已有注意力补丁，保留原有补丁",
+            "legacy_kj_wrapper": "旧 KJ 低显存 block-forward 不支持原生 SOL 回调",
+            "native_interface": "原生 SOL 节点接口不匹配",
+        }
+        logging.warning("BUNNY SOL 已回退：%s；低显存模式=%s；保留原有注意力路径", messages[reason], low)
+        report.update(active=False, fallback_reason=reason)
+    else:
+        report["active"] = wanted_sol
     return model
-
 
 def choose_seed(plan):
     return secrets.randbelow(2 ** 48) if plan.get("seed_mode") == "随机 Random" else int(plan["seed"])
@@ -370,43 +510,101 @@ def _select_pack_seg_slot_ids(body, seg_assets, tag_label):
     if not seg_assets:
         return []
     ids = sorted({int(k) for k in re.findall(r"<" + tag_label + r"\s+(\d+)>", str(body or ""), re.I)})
-    return ids if ids else list(range(1, len(seg_assets) + 1))
+    return ids if ids else [n for n, asset in enumerate(seg_assets, 1) if asset]
 
 
 def bind_refs(prompt, refs):
+    """BUNNY numbers standalone voices and paired soundtracks independently.
+
+    H3 consumes images, then each selected video with its own soundtrack first,
+    then independent voices. Resolve all labels from the original prompt once.
+    """
     refs = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (refs or {}).items()}
     prompt = str(prompt or "")
-    for label, group, prefix in [("Picture", "ref_images", "ref_image"), ("Audio", "ref_audios", "ref_audio")]:
-        pattern = r"<" + label + r"\s+(\d+)>"
-        ids = sorted({int(k) for k in re.findall(pattern, prompt, re.I)})
+    labels = ("Picture", "Video", "VideoAudio", "Audio")
+    tags = {label: {int(k) for k in re.findall(r"<" + label + r"\s+(\d+)>", prompt, re.I)}
+            for label in labels}
+    tracks = refs.get("ref_video_audios") or {}
+    if tracks:
+        tags["Video"].update(tags["VideoAudio"])
+    remap = {}
+    for label, group, prefix in [("Picture", "ref_images", "ref_image"),
+                                 ("Video", "ref_videos", "ref_video"),
+                                 ("Audio", "ref_audios", "ref_audio")]:
+        ids = sorted(tags[label])
         src = refs.get(group) or {}
-        if not ids:
-            continue
+        if ids and src:
+            missing = [k for k in ids if f"{prefix}_{k - 1}" not in src]
+            if missing:
+                raise ValueError(f"提示词引用了 <{label} {missing[0]}>，请先导入或启用对应素材槽位 {missing}（或停用全部参考按纯文字运行）")
+        if label == "Video" and src and not ids:
+            # The native node enumerates input values, including sparse slots.
+            ids = sorted(int(k.rsplit("_", 1)[-1]) + 1 for k in src)
         if not src:
-            # Pure-text / zero-ref tolerance: when ALL reference nodes of this type are closed (Bypassed),
-            # strip leftover template <Picture N> / <Audio N> tags cleanly instead of crashing the run.
-            cleaned = re.sub(r"[ \t]*<" + label + r"\s+\d+>[ \t]*", " ", prompt, flags=re.I)
-            cleaned = re.sub(r" +([,.;:!?，。；：！？])", r"\1", cleaned)
-            prompt = re.sub(r" {2,}", " ", cleaned).strip()
-            refs[group] = {}
-            logging.info("[BUNNY 纯文字容错] 当前未启用任何 %s 参考素材，已自动忽略提示词中的 <%s> 标签并按纯文字模式运行", label, label)
-            continue
-        missing = [k for k in ids if f"{prefix}_{k - 1}" not in src]
-        if missing:
-            raise ValueError(f"提示词引用了 <{label} {missing[0]}>，请先导入或启用对应素材槽位 {missing}（或停用全部参考按纯文字运行）")
-        refs[group] = {f"{prefix}_{j}": src[f"{prefix}_{k - 1}"] for j, k in enumerate(ids)}
-        prompt = re.sub(pattern, lambda m: f"<{label} {ids.index(int(m[1])) + 1}>", prompt, flags=re.I)
-    if not (refs.get("ref_videos") or {}) and re.search(r"<Video\s+\d+>", prompt, re.I):
-        cleaned_v = re.sub(r"[ \t]*<Video\s+\d+>[ \t]*", " ", prompt, flags=re.I)
-        cleaned_v = re.sub(r" +([,.;:!?，。；：！？])", r"\1", cleaned_v)
-        prompt = re.sub(r" {2,}", " ", cleaned_v).strip()
-    return prompt, refs
+            ids = []
+        if label == "Video":
+            sounds = [k for k in ids if f"ref_video_audio_{k - 1}" in tracks]
+            missing = sorted(tags["VideoAudio"] - set(sounds))
+            if tracks and missing:
+                raise ValueError(f"提示词引用了 <VideoAudio {missing[0]}>，请连接 video_audio_{missing[0]} 及对应参考视频")
+            refs["ref_video_audios"] = {
+                f"ref_video_audio_{j}": tracks[f"ref_video_audio_{k - 1}"]
+                for j, k in enumerate(ids) if k in sounds
+            }
+            remap["VideoAudio"] = {k: j + 1 for j, k in enumerate(sounds)}
+        if ids:
+            refs[group] = {f"{prefix}_{j}": src[f"{prefix}_{k - 1}"] for j, k in enumerate(ids)}
+        offset = len(remap["VideoAudio"]) if label == "Audio" else 0
+        remap[label] = {k: offset + j + 1 for j, k in enumerate(ids)}
+
+    # Remove a disabled group's template labels before rewriting any of the
+    # original audio labels. In particular, keep <VideoAudio N> independent.
+    for label in labels:
+        if tags[label] and not remap[label]:
+            prompt = re.sub(r"[ \t]*<" + label + r"\s+\d+>[ \t]*", " ", prompt, flags=re.I)
+            prompt = re.sub(r" +([,.;:!?，。；：！？])", r"\1", prompt)
+            prompt = re.sub(r" {2,}", " ", prompt).strip()
+            logging.info("[BUNNY 纯文字容错] 已忽略未启用的 <%s> 标签", label)
+    def tag(m):
+        label = next(k for k in labels if k.lower() == m[1].lower())
+        ordinal = remap[label][int(m[2])]
+        return f"<{'Audio' if label == 'VideoAudio' else label} {ordinal}>"
+    return re.sub(r"<(Picture|Video|VideoAudio|Audio)\s+(\d+)>", tag, prompt, flags=re.I), refs
+
+
+def _window_video_refs(refs, length):
+    """Match native H3's 24fps floor-to-grid behavior before the large resize."""
+    if not refs.get("ref_videos"):
+        return refs
+    tracks = refs.get("ref_video_audios") or {}
+    videos, sounds = {}, {}
+    for key, video in refs["ref_videos"].items():
+        index = int(key.rsplit("_", 1)[-1])
+        if getattr(video, "ndim", 0) != 4 or min(video.shape[1:3]) < 1 or video.shape[-1] < 3:
+            raise ValueError("参考视频需要 [帧数, 高, 宽, RGB] 格式的 IMAGE 帧序列")
+        count = min(int(length), int(video.shape[0]))
+        if count < 5:
+            raise ValueError(f"所选参考视频仅有 {count} 帧，H3 至少需要 5 帧（24 fps）")
+        n = 5 + 17 * ((count - 5) // 17)
+        videos[key] = video[:n, ..., :3]
+        audio_key = f"ref_video_audio_{index}"
+        if audio_key in tracks:
+            track = tracks[audio_key]
+            rate = int(track["sample_rate"])
+            data = track["waveform"]
+            if rate <= 0 or data.ndim != 3 or min(data.shape) < 1:
+                raise ValueError("视频原声需要有效的采样率与非空的 AUDIO 波形")
+            # H3 encodes the whole supplied soundtrack even when trimming video.
+            # Preserve short audio, do not add synthetic silence.
+            sounds[audio_key] = dict(track, waveform=data[:1, ..., :round(n * rate / FPS)])
+    return dict(refs, ref_videos=videos, ref_video_audios=sounds)
 
 
 def render(model_a, model_b, clip, vae, av, refs, prompt, w, h, length, guide, music, seed, sg, methods, tile, overlap, carry=None, shot_no=1, low_vram=False):
     prompt, refs = bind_refs(prompt, refs)
+    refs = _window_video_refs(refs, length)
     has_any_ref = any(bool(refs.get(k)) for k in ("ref_images", "ref_videos", "ref_audios"))
-    if not has_any_ref and hasattr(h3, "MiniMaxH3ImageToVideo"):
+    if not has_any_ref and carry is None and guide is None and hasattr(h3, "MiniMaxH3ImageToVideo"):
         pos, latent = h3.MiniMaxH3ImageToVideo.execute(clip, vae, prompt, w, h, length).result
     else:
         pos, latent = h3.MiniMaxH3ReferenceToVideo.execute(clip, prompt, w, h, length, vae=vae, audio_vae=av, **refs).result
@@ -414,22 +612,31 @@ def render(model_a, model_b, clip, vae, av, refs, prompt, w, h, length, guide, m
 
     if carry is not None:
         cls = nodes.NODE_CLASS_MAPPINGS["MiniMaxH3MotionContext"]
-        result = cls().apply(
-            conditioning=pos,
-            vae=vae,
-            latent=latent,
+        apply = cls().apply
+        args = dict(
+            conditioning=pos, latent=latent,
             context_length=str(carry["n"]),
             audio_context_length=min(18, carry["n"]),
             context_latent={"samples": [carry["video"], carry["audio"]]},
         )
+        params = inspect.signature(apply).parameters
+        if "vae" in params or any(x.kind == inspect.Parameter.VAR_KEYWORD for x in params.values()):
+            args["vae"] = vae
+        result = apply(**args)
         pos, trim = result[:2]
         if trim != carry["n"]:
             raise RuntimeError("请检查 Motion Context 插件的续接帧数")
-        if len(result) > 2 and isinstance(result[2], dict):
+        if len(result) > 2:
+            if not isinstance(result[2], dict) or "samples" not in result[2]:
+                raise RuntimeError("Motion Context 没有返回有效续接 latent")
             latent = result[2]
+        logging.info("[BUNNY 续接已应用] 第%d段 AV latent context=%s trim=%s 返回latent=%s noise_mask=%s",
+                     shot_no, carry["n"], trim, len(result) > 2, isinstance(latent, dict) and "noise_mask" in latent)
     del carry
     if guide is not None or music is not None:
         pos = h3.MiniMaxH3AddGuide.execute(pos, latent, 0, vae, av, guide, music).result[0]
+        if guide is not None:
+            logging.info("[BUNNY 续接已应用] 第%d段 原帧 context=%d", shot_no, len(guide))
     del guide, music
     # Step 1 done -> Purge TE (25.8GB) & ref VAE pages before Pass 1 UNet loads!
     purge_vram_and_ram(f"段{shot_no}·步1编码完成->清显存进一采", unload_models=True, trim_ram=True)
@@ -459,11 +666,11 @@ def render(model_a, model_b, clip, vae, av, refs, prompt, w, h, length, guide, m
     net = vae.first_stage_model
     if not getattr(net, "tiling", False) or getattr(net, "noncausal", False):
         raise ValueError("需要原生 H3 时空分块 Video VAE，当前 VAE 不支持手动分块")
-    eff_tile = min(tile, 192) if (unload_between_passes and (w * h >= 921600 or length >= 121)) else tile
+    # V3.5.2: keep the reference H3 spatial tile (256/64) even on low VRAM.
     old = net.tile_size, net.tile_overlap_min
     try:
-        net.tile_size, net.tile_overlap_min = eff_tile, overlap
-        logging.info("BUNNY H3 tile=%d overlap=%d chunks=%s", eff_tile, overlap, net.tokens_chunk_size)
+        net.tile_size, net.tile_overlap_min = tile, overlap
+        logging.info("BUNNY H3 tile=%d overlap=%d chunks=%s", tile, overlap, net.tokens_chunk_size)
         frames = nodes.VAEDecode().decode(vae, latent)[0].cpu()
     finally:
         net.tile_size, net.tile_overlap_min = old
@@ -474,6 +681,97 @@ def metadata(p):
     p_res = Path(p).resolve()
     out_res = Path(folder_paths.get_output_directory()).resolve()
     return dict(filename=p_res.name, subfolder=p_res.parent.relative_to(out_res).as_posix(), type="output")
+
+
+def _restore_film_state(event, run_dir, shots):
+    """Apply the same shot selection and duration rules in the player and library."""
+    status = dict(event.get("status") or {})
+    filename = (event.get("final") or {}).get("filename")
+    if filename:
+        master = run_dir / Path(filename).with_suffix(".master.mkv").name
+        if master.is_file() and not master.is_symlink() and master.stat().st_size > 0:
+            event["master"] = metadata(master)
+    try:
+        rec = json.loads((run_dir / "recipe.json").read_text("utf-8"))
+        if not isinstance(rec, dict):
+            rec = {}
+    except (OSError, ValueError, TypeError):
+        rec = {}
+    for key in ("requested_range", "actual_range"):
+        if isinstance(rec.get(key), list):
+            event[key] = rec[key]
+    if not shots:
+        return event
+    target = next((p for p in shots if p.stem[5:].isdigit() and int(p.stem[5:]) == status.get("shot")), shots[-1])
+    event["current"] = metadata(target)
+    played = int(target.stem[5:])
+    if status:
+        status["shot"] = played
+        pcm = [p.with_suffix(".pcm") for p in shots]
+        try:
+            sizes = [p.stat().st_size for p in pcm if not p.is_symlink() and p.is_file()]
+            if len(sizes) == len(pcm) and all(s > 0 and s % 8000 == 0 for s in sizes):
+                status.setdefault("generated_total", status.get("total"))
+                status["total"] = sum(s // 8000 for s in sizes)
+        except OSError:
+            pass
+        for key in ("actual_seeds", "actual_seed_ids"):
+            if key not in status and isinstance(rec.get(key), dict):
+                status[key] = rec[key]
+            if key in status:
+                event[key] = status[key]
+        event["status"] = status
+        plan = rec.get("plan")
+        if ((isinstance(plan, dict) and str(plan.get("shot_range") or "").strip())
+                or (isinstance(status.get("count"), int) and status["count"] < len(shots))):
+            event["rerolled_shot"] = played
+    return event
+def completed_films():
+    """List finished films and standalone ranges, including prior releases."""
+    base = Path(folder_paths.get_output_directory()).resolve() / "BUNNY_Combat"
+    records = []
+    if not base.is_dir() or base.is_symlink():
+        return records
+
+    def is_asset(path):
+        return not path.is_symlink() and path.is_file() and path.stat().st_size > 0
+
+    for d in sorted(base.iterdir(), key=lambda x: x.name, reverse=True):
+        if not re.fullmatch(r"\d{8}_\d{6}_[a-f0-9]+", d.name) or d.is_symlink() or not d.is_dir():
+            continue
+        try:
+            log = d / "run.jsonl"
+            if not is_asset(log):
+                continue
+            status = json.loads(log.read_text("utf-8").splitlines()[-1])
+            if not isinstance(status, dict) or status.get("position") != status.get("count") or not isinstance(status.get("size"), list):
+                continue
+            full = d / "BUNNY_FULL.mp4"
+            ranges = sorted(x for x in d.glob("BUNNY_RANGE_*-*.mp4")
+                            if re.fullmatch(r"BUNNY_RANGE_\d{4}-\d{4}\.mp4", x.name) and is_asset(x))
+            final = full if is_asset(full) else (ranges[-1] if ranges else None)
+            if final is None:
+                continue
+            shots = sorted(x for x in d.glob("shot_*.mp4")
+                           if re.fullmatch(r"shot_\d{4}\.mp4", x.name) and is_asset(x))
+            acc = sorted(x for x in d.glob("through_*.mp4")
+                         if re.fullmatch(r"through_\d{4}\.mp4", x.name) and is_asset(x))
+            entries = [dict(shot=int(x.stem.split("_")[-1]), file=metadata(x)) for x in shots]
+            event = dict(final=metadata(final), status=status, run=d.name, range_only=final != full, all_shots=entries)
+            _restore_film_state(event, d, shots)
+            if acc:
+                event["cumulative"] = metadata(acc[-1])
+            records.append(event)
+            if len(records) >= 100:
+                break
+        except (OSError, ValueError, IndexError, TypeError):
+            continue
+    return records
+
+
+@PromptServer.instance.routes.get("/bunny-combat/v1/films")
+async def films_info(request):
+    return web.json_response({"films": await asyncio.to_thread(completed_films)})
 
 
 PACK_FORMAT = "BUNNY.Pack/1"
@@ -493,7 +791,7 @@ def _safe_stem(name):
 
 
 _LORA_TAG_RE = re.compile(
-    r"@lora\s*:\s*([^@\r\n]{1,80}?)\s*@|[\[\【]\s*lora\s*[:：]\s*([^\]\】\r\n]{1,80}?)\s*[\]\】]",
+    r"@lora\s*:\s*((?:\\[\\@]|[^@\\\r\n]|\\(?![\\@])){1,80}?)\s*@|[\[\【]\s*lora\s*[:：]\s*([^\]\】\r\n]{1,80}?)\s*[\]\】]",
     re.I,
 )
 _LEAD_META_RE = re.compile(
@@ -502,11 +800,17 @@ _LEAD_META_RE = re.compile(
     r"|[\[\【]\s*\d+(?:\.\d+)?\s*(?:s|sec|秒|b|拍)?\s*[\]\】]"
     r"|@(?:cut|continue)@"
     r"|[\[\【]\s*(?:切镜|cut|续接|continue)\s*[\]\】]"
-    r"|@lora\s*:\s*[^@\r\n]{1,80}?\s*@"
+    r"|@lora\s*:\s*(?:\\[\\@]|[^@\\\r\n]|\\(?![\\@])){1,80}?\s*@"
     r"|[\[\【]\s*lora\s*[:：]\s*[^\]\】\r\n]{1,80}?\s*[\]\】]"
     r"))+",
     re.I,
 )
+
+
+def _lora_tag_name(match):
+    if match.group(1) is not None:
+        return re.sub(r"\\([\\@])", r"\1", match.group(1)).strip()
+    return (match.group(2) or "").strip()
 
 
 def _pull_inline_lora_tag(text):
@@ -517,7 +821,7 @@ def _pull_inline_lora_tag(text):
     head = m_lead.group(0)
     found = None
     for m in _LORA_TAG_RE.finditer(head):
-        val = (m.group(1) or m.group(2) or "").strip()
+        val = _lora_tag_name(m)
         if val:
             found = val
     if not found:
@@ -541,13 +845,15 @@ def _match_shelf_recipe_by_name(name, book_items=None):
             book_items = (disk_library() or {}).get("items") or []
         except Exception:
             book_items = []
-    for it in book_items:
-        rec = it.get("recipe") if isinstance(it, dict) else None
-        if isinstance(rec, dict) and _norm_recipe_key(rec.get("name")) == key:
-            try:
-                return validate(rec)
-            except Exception:
-                continue
+    name_exact = str(name).strip().casefold()
+    candidates = [it["recipe"] for it in book_items if isinstance(it,dict) and isinstance(it.get("recipe"),dict)]
+    exact = [rec for rec in candidates if str(rec.get("name", "")).strip().casefold() == name_exact]
+    matched = exact or [rec for rec in candidates if _norm_recipe_key(rec.get("name")) == key]
+    if len(matched) > 1:
+        labels = "、".join(str(rec["name"]) for rec in matched)
+        raise ValueError(f"配方「{name}」匹配到多个候选（{labels}），请明确指定书架名称或内嵌配方")
+    if matched:
+        return validate(matched[0])
     return None
 
 
@@ -572,102 +878,144 @@ def _natural_key(s):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(s))]
 
 
-def normalize_pack_dict(obj):
+def normalize_pack_dict(obj, *, read_file=None, save_asset=None, file_exists=None):
+    """Normalize both UI cards and manifests. Only the ZIP importer reads bundled files."""
     if not isinstance(obj, dict) or obj.get("format") != PACK_FORMAT:
         return None
-    segs_raw = obj.get("segments")
+    segs_raw = obj.get("segments") or obj.get("shots") or obj.get("parts")
     if not isinstance(segs_raw, list) or not segs_raw:
         return None
     book_items = None
-    out_segs = []
-    for idx, s in enumerate(segs_raw, 1):
-        if not isinstance(s, dict):
-            continue
-        dur = s.get("duration", s.get("seconds", s.get("sec", 5.0)))
-        try:
-            dur = max(0.5, min(15.0, float(dur)))
-        except (TypeError, ValueError):
-            dur = 5.0
-        mode_raw = str(s.get("mode", "cut" if idx == 1 else "continue")).strip().lower()
-        mode = "cut" if mode_raw in ("cut", "切镜", "hard_cut") or idx == 1 else "continue"
-        raw_prompt = str(s.get("prompt", s.get("script", s.get("text", ""))) or "").strip()
-        inline_lora, prompt = _pull_inline_lora_tag(raw_prompt)
-        prompt = prompt.strip()
-        pics = [
-            ("@prev_tail" if _is_tail_placeholder(x) else str(x).replace("\\", "/").lstrip("/"))
-            for x in (s.get("pictures") or s.get("images") or [])
-            if str(x).strip()
-        ][:9]
-        auds = [str(x).replace("\\", "/").lstrip("/") for x in (s.get("audios") or s.get("voices") or []) if str(x).strip()][:3]
+    recipe_fields = {"recipe", "lora_file", "lora", "lora_name", "lora_hint"}
 
-        seg_recipe = None
-        raw_rec = s.get("recipe")
-        if isinstance(raw_rec, str) and raw_rec.lstrip().startswith("{"):
-            try:
-                raw_rec = json.loads(raw_rec)
-            except Exception:
-                raw_rec = None
-        if isinstance(raw_rec, dict):
-            try:
-                seg_recipe = validate(raw_rec)
-            except Exception:
-                seg_recipe = None
+    def file_bytes(ref, label):
+        if read_file is None:
+            raise ValueError(f"{label}需要外部文件 {ref}，请将文件与 manifest.json 一起放入 ZIP 后导入")
+        return read_file(ref, label)
 
-        lora_hint = None
-        if seg_recipe is None:
-            wanted = s.get("lora") or s.get("lora_name") or inline_lora or s.get("lora_hint")
-            if isinstance(wanted, dict):
+    def spec(source, label, inline=None):
+        rec = source.get("recipe")
+        if rec is not None:
+            if isinstance(rec, str):
                 try:
-                    seg_recipe = validate(wanted)
-                except Exception:
-                    seg_recipe = None
-            elif isinstance(wanted, str) and wanted.strip():
-                wanted_clean = wanted.strip()[:80]
-                if book_items is None:
-                    try:
-                        book_items = (disk_library() or {}).get("items") or []
-                    except Exception:
-                        book_items = []
-                matched = _match_shelf_recipe_by_name(wanted_clean, book_items)
-                if matched is not None:
-                    seg_recipe = matched
+                    rec = json.loads(rec.lstrip("\ufeff"))
+                except ValueError:
+                    raise ValueError(f"{label}内嵌 LoRA 配方 JSON 无效") from None
+        path = source.get("lora_file")
+        named = source.get("lora") or source.get("lora_name") or inline or source.get("lora_hint")
+        if rec is None and not path:
+            if isinstance(named, dict):
+                rec = named
+            elif isinstance(named, str) and named.strip():
+                candidate = named.strip()
+                if (candidate.lower().endswith((".bunnylora", ".json")) and
+                        file_exists is not None and file_exists(candidate)):
+                    path = candidate
                 else:
-                    lora_hint = wanted_clean
+                    return {"lora_hint": candidate[:80]}
+            elif named is not None and named != "":
+                raise ValueError(f"{label}的 LoRA 配方名称无效")
+            else:
+                return {}
+        if rec is None and path:
+            if not isinstance(path, str) or not path.strip():
+                raise ValueError(f"{label}的 lora_file 应为包内文件名")
+            raw = file_bytes(path.strip(), label + " LoRA 配方")
+            try:
+                rec = json.loads(raw.decode("utf-8-sig"))
+            except ValueError:
+                raise ValueError(f"{label}配方文件 {path} 无法读取") from None
+        try:
+            return {"recipe": validate(rec)}
+        except ValueError as exc:
+            raise ValueError(f"{label} LoRA 配方无效（{path or '内嵌'}）{exc}") from None
 
-        seg_item = dict(
+    def slots(s, key, alias, limit, label):
+        paths = s.get(key) or s.get(alias) or []
+        if not isinstance(paths, list):
+            raise ValueError(f"{label} 的 {key} 应为素材路径数组")
+        if len(paths) > limit:
+            raise ValueError(f"{label} 的 {key} 共 {len(paths)} 项，最多 {limit} 项，请精简后导入")
+        out = []
+        for slot, path in enumerate(paths, 1):
+            if path is None or (isinstance(path, str) and not path.strip()):
+                out.append("")
+                continue
+            if not isinstance(path, str):
+                raise ValueError(f"{label} 的 {key} 第 {slot} 项不是素材路径")
+            if key == "pictures" and _is_tail_placeholder(path):
+                out.append("@prev_tail")
+            elif save_asset is not None:
+                out.append(save_asset(path, key, f"{label} {key} {slot}"))
+            else:
+                out.append(path.replace("\\", "/").lstrip("/"))
+        while out and not out[-1]:
+            out.pop()
+        return out
+
+    out_segs = []
+    inherited = None
+    aliases = recipe_fields | {"prompt_file", "script", "text", "images", "voices", "sec", "seconds", "seed"}
+    for idx, s in enumerate(segs_raw, 1):
+        label = f"第 {idx} 段"
+        if not isinstance(s, dict):
+            raise ValueError(f"{label}必须是场记对象")
+        raw_prompt = str(s.get("prompt") or s.get("script") or s.get("text") or "").strip()
+        if not raw_prompt and s.get("prompt_file"):
+            raw_prompt = file_bytes(s["prompt_file"], label + " prompt_file").decode("utf-8-sig").strip()
+        parsed_sec, parsed_mode, prompt, inline = extract_shot_meta_ex("", raw_prompt, 5.0, 120.0)
+        # Explicit cards win. Use legacy inline tags only for missing fields.
+        dur = s.get("duration", s.get("seconds", s.get("sec", parsed_sec)))
+        try:
+            dur = float(dur)
+            if not math.isfinite(dur):
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{label}时长无效") from None
+        dur = max(0.5, min(15.0, dur))
+        mode_raw = str(s.get("mode", parsed_mode)).strip().lower()
+        mode = "cut" if idx == 1 or mode_raw in ("cut", "切镜", "hard_cut") else "continue"
+
+        binding = spec(s, label, inline)
+        if not binding:
+            if inherited is None:
+                inherited = spec(obj, "manifest 顶层")
+            binding = inherited
+        hint = binding.get("lora_hint")
+        if hint:
+            if book_items is None:
+                book_items = (disk_library() or {}).get("items") or []
+            matched = _match_shelf_recipe_by_name(hint, book_items)
+            if matched is not None:
+                binding = {"recipe": matched}
+        seg_item = {k:v for k,v in s.items() if k not in aliases}
+        seg_item.update(
             id=str(s.get("id") or f"seg_{idx}"),
-            title=str(s.get("title") or f"第 {idx} 段").strip()[:48],
-            duration=round(dur, 2),
-            mode=mode,
-            prompt=prompt,
-            pictures=pics,
-            audios=auds,
+            title=str(s.get("title") or label).strip()[:48],
+            duration=round(dur, 2), mode=mode, prompt=prompt.strip(),
+            pictures=slots(s, "pictures", "images", 9, label),
+            audios=slots(s, "audios", "voices", 3, label),
+            **binding,
         )
-        if seg_recipe is not None:
-            seg_item["recipe"] = seg_recipe
-        elif lora_hint:
-            seg_item["lora_hint"] = lora_hint
         if s.get("seed") is not None:
             try:
                 sv = int(s["seed"])
-                if 0 <= sv <= 2 ** 48:
-                    seg_item["seed"] = sv
-            except (TypeError, ValueError):
-                pass
+                if not 0 <= sv <= 2 ** 48 or isinstance(s["seed"], bool) or (
+                        isinstance(s["seed"], float) and sv != s["seed"]):
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"{label}的 seed 应为 0 至 {2 ** 48} 的整数") from None
+            seg_item["seed"] = sv
         out_segs.append(seg_item)
-    if not out_segs:
-        return None
-    act = obj.get("active_index", 0)
     try:
-        act = max(0, min(len(out_segs) - 1, int(act)))
-    except (TypeError, ValueError):
-        act = 0
-    return dict(
-        format=PACK_FORMAT,
-        title=str(obj.get("title") or "智能体场记包").strip()[:80],
-        active_index=act,
-        segments=out_segs,
-    )
+        active = max(0, min(len(out_segs) - 1, int(obj.get("active_index", 0))))
+    except (TypeError, ValueError, OverflowError):
+        active = 0
+    skip = recipe_fields | {"segments", "shots", "parts"}
+    out = {k:v for k,v in obj.items() if k not in skip}
+    out.update(format=PACK_FORMAT, title=str(obj.get("title") or "智能体场记包").strip()[:80],
+               active_index=active, segments=out_segs)
+    return out
 
 
 def unpack_agent_bundle(raw_bytes, filename_hint="bundle.zip"):
@@ -676,7 +1024,7 @@ def unpack_agent_bundle(raw_bytes, filename_hint="bundle.zip"):
     if len(raw_bytes) > 256 * 1024 * 1024:
         raise ValueError("场记包超过 256MB 上限")
     # Pure JSON manifest without zip
-    trimmed = raw_bytes.lstrip()
+    trimmed = raw_bytes.removeprefix(b"\xef\xbb\xbf").lstrip()
     if trimmed.startswith(b"{") and not zipfile.is_zipfile(io.BytesIO(raw_bytes)):
         obj = json.loads(raw_bytes.decode("utf-8-sig"))
         obj["format"] = PACK_FORMAT
@@ -708,7 +1056,11 @@ def unpack_agent_bundle(raw_bytes, filename_hint="bundle.zip"):
     first_parts = {p.split("/", 1)[0] for p in entries if "/" in p}
     if len(first_parts) == 1 and all("/" in p for p in entries):
         prefix = next(iter(first_parts)) + "/"
-        entries = {p[len(prefix):]: b for p, b in entries.items() if p[len(prefix):]}
+        unwrapped = {p[len(prefix):]: b for p, b in entries.items() if p[len(prefix):]}
+        # Keep a lone 01-12s-cut/prompt.txt folder: its name carries timing.
+        if (any(k.lower() in ("manifest.json", "bunnypack.json", "pack.json") for k in unwrapped)
+                or not any("/" not in k and Path(k).suffix.lower() in (".md", ".txt") for k in unwrapped)):
+            entries = unwrapped
 
     lower_map = {k.lower(): k for k in entries}
     manifest_key = next((lower_map[m] for m in ("manifest.json", "bunnypack.json", "pack.json") if m in lower_map), None)
@@ -727,88 +1079,39 @@ def unpack_agent_bundle(raw_bytes, filename_hint="bundle.zip"):
             return cands[0]
         return None
 
-    def save_entry(ref_path):
+    def read_file(path, label):
+        key = find_entry_key(path)
+        if key is None:
+            raise ValueError(f"{label} 未找到包内文件 {path}")
+        return entries[key]
+
+    def save_entry(ref_path, kind=None, label="场记包"):
         actual_key = find_entry_key(ref_path)
         if actual_key is None:
-            raise ValueError(f"场记包内缺少素材文件: {ref_path}")
+            raise ValueError(f"{label} 缺少素材文件 {ref_path}")
+        if kind and Path(actual_key).suffix.lower() not in (PACK_IMG_EXTS if kind == "pictures" else PACK_AUD_EXTS):
+            raise ValueError(f"{label} 的素材类型不正确（{ref_path}）")
         if actual_key not in saved_cache:
             saved_cache[actual_key] = _store_pack_asset(entries[actual_key], Path(actual_key).name)
         return saved_cache[actual_key]
 
     def parse_bundled_recipe(ref_path, label):
-        ak = find_entry_key(ref_path)
-        if ak is None:
-            raise ValueError(f"{label}未找到配方文件: {ref_path}")
+        raw = read_file(ref_path, label)
         try:
-            return validate(json.loads(entries[ak].decode("utf-8-sig")))
-        except Exception as exc:
-            raise ValueError(f"{label}配方文件 ({ref_path}) 无效: {exc}") from None
-
-    def extract_seg_lora_spec(spec_dict, label, fallback_spec=None):
-        rec_obj = spec_dict.get("recipe")
-        if isinstance(rec_obj, dict):
-            try:
-                return validate(rec_obj), None
-            except Exception as exc:
-                raise ValueError(f"{label}内嵌 LoRA 配方无效: {exc}") from None
-        lfile = spec_dict.get("lora_file")
-        if isinstance(lfile, str) and lfile.strip():
-            return parse_bundled_recipe(lfile.strip(), label), None
-        lname = spec_dict.get("lora") if spec_dict.get("lora") is not None else spec_dict.get("lora_name")
-        if isinstance(lname, dict):
-            try:
-                return validate(lname), None
-            except Exception as exc:
-                raise ValueError(f"{label}内嵌 LoRA 配方无效: {exc}") from None
-        if isinstance(lname, str) and lname.strip():
-            s_val = lname.strip()
-            if s_val.lower().endswith((".bunnylora", ".json")) and find_entry_key(s_val) is not None:
-                return parse_bundled_recipe(s_val, label), None
-            return None, s_val
-        if fallback_spec is not None:
-            return fallback_spec
-        return None, None
+            return validate(json.loads(raw.decode("utf-8-sig")))
+        except ValueError as exc:
+            raise ValueError(f"{label}配方文件 {ref_path} 无效，{exc}") from None
 
     if manifest_key is not None:
-        raw_manifest = json.loads(entries[manifest_key].decode("utf-8-sig"))
-        segs_in = raw_manifest.get("segments") or raw_manifest.get("shots") or raw_manifest.get("parts") or []
-        if not isinstance(segs_in, list) or not segs_in:
-            raise ValueError("manifest.json 中 segments 为空")
-        pack_default_lora = extract_seg_lora_spec(raw_manifest, "manifest 顶层")
-        built_segs = []
-        for idx, s in enumerate(segs_in, 1):
-            if not isinstance(s, dict):
-                continue
-            prompt_txt = str(s.get("prompt") or s.get("script") or s.get("text") or "").strip()
-            pfile = s.get("prompt_file")
-            if not prompt_txt and pfile:
-                ak = find_entry_key(pfile)
-                if not ak:
-                    raise ValueError(f"第 {idx} 段未找到 prompt_file: {pfile}")
-                prompt_txt = entries[ak].decode("utf-8-sig").strip()
-            pics_in = s.get("pictures") or s.get("images") or []
-            auds_in = s.get("audios") or s.get("voices") or []
-            pics_saved = [("@prev_tail" if _is_tail_placeholder(x) else save_entry(x)) for x in pics_in[:9]]
-            auds_saved = [save_entry(x) for x in auds_in[:3]]
-            seg_rec, seg_lora_name = extract_seg_lora_spec(s, f"第 {idx} 段", pack_default_lora)
-            seg_entry = dict(
-                id=s.get("id") or f"seg_{idx}",
-                title=s.get("title") or f"第 {idx} 段",
-                duration=s.get("duration", s.get("seconds", s.get("sec", 5.0))),
-                mode=s.get("mode", "cut" if idx == 1 else "continue"),
-                prompt=prompt_txt,
-                pictures=pics_saved,
-                audios=auds_saved,
-            )
-            if seg_rec is not None:
-                seg_entry["recipe"] = seg_rec
-            elif seg_lora_name:
-                seg_entry["lora"] = seg_lora_name
-            built_segs.append(seg_entry)
-        title = raw_manifest.get("title") or Path(filename_hint).stem.replace(".bunnypack", "")
-        norm = normalize_pack_dict(dict(format=PACK_FORMAT, title=title, active_index=0, segments=built_segs))
+        obj = json.loads(entries[manifest_key].decode("utf-8-sig"))
+        if not isinstance(obj, dict):
+            raise ValueError("manifest.json 应为场记对象")
+        obj["format"] = PACK_FORMAT
+        if not obj.get("title"):
+            obj["title"] = Path(filename_hint).stem.replace(".bunnypack", "")
+        norm = normalize_pack_dict(obj, read_file=read_file, save_asset=save_entry, file_exists=find_entry_key)
         if not norm:
-            raise ValueError("场记包解析后无有效段落")
+            raise ValueError("manifest.json 中 segments 为空")
         return norm
 
     # Fallback Mode B: Auto-discover folder-based segments (e.g. 01/prompt.md + 01/P1.png + optional 01/custom.bunnylora)
@@ -826,6 +1129,8 @@ def unpack_agent_bundle(raw_bytes, filename_hint="bundle.zip"):
         loras = [f for f in flist if Path(f).suffix.lower() == ".bunnylora"]
         if not txts and not imgs:
             continue
+        if len(imgs) > 9 or len(auds) > 3:
+            raise ValueError(f"目录 {folder} 包含 {len(imgs)} 图、{len(auds)} 音，每段最多 9 图、3 音")
         raw_text = entries[txts[0]].decode("utf-8-sig").strip() if txts else ""
         sec, mode, clean_body, lora_tag = extract_shot_meta_ex(folder, raw_text, 5.0, 120.0)
         idx = len(built_segs) + 1
@@ -837,8 +1142,8 @@ def unpack_agent_bundle(raw_bytes, filename_hint="bundle.zip"):
             duration=sec,
             mode=mode,
             prompt=clean_body,
-            pictures=[save_entry(x) for x in imgs[:9]],
-            audios=[save_entry(x) for x in auds[:3]],
+            pictures=[save_entry(x) for x in imgs],
+            audios=[save_entry(x) for x in auds],
         )
         if loras:
             seg_entry["recipe"] = parse_bundled_recipe(loras[0], f"目录 {folder} ")
@@ -919,21 +1224,22 @@ def _load_seg_audio(rel_path):
         return dict(waveform=wf, sample_rate=48000)
 
 
-def timeline_from_segments(segments, default_sec, start, end, context, grid):
+def timeline_from_segments(segments, default_sec, start, end, context, grid, *, validate_bodies=True):
     sections = []
     duration = 0.0
     for idx, seg in enumerate(segments, 1):
         sec_base = float(seg.get("duration") or default_sec or 5.0)
         mode_base = "cut" if idx == 1 or seg.get("mode") == "cut" else "continue"
         sec, mode_override, body = extract_shot_meta("", seg.get("prompt", ""), sec_base, 120.0)
-        # Respect segment card explicit cut/continue unless inline @cut@ explicitly overrides
-        raw_p = str(seg.get("prompt") or "").lstrip()
-        has_inline_mode = bool(re.match(r"^(?:@[a-z]+@|[\[\【]\s*(?:切镜|cut|续接|continue)\s*[\]\】])", raw_p, re.I))
-        mode = mode_override if has_inline_mode else mode_base
+        # Pack card controls the mode. Inline tags were parsed on import / automatic split.
+        mode = mode_base
+        sec = sec_base
         if idx == 1:
             mode = "cut"
-        if not body or body.startswith(("&", "@")) or not .25 <= sec <= 15:
-            raise ValueError(f"场记包第 {idx} 段（{seg.get('title', idx)}）提示词为空或时长超出 0.25–15 秒")
+        if not .25 <= sec <= 15:
+            raise ValueError(f"场记包第 {idx} 段时长超出 0.25–15 秒")
+        if validate_bodies and start <= idx <= (end or len(segments)):
+            _validate_scene_body(idx, body, seg)
         duration += sec
         sections.append((round(duration * FPS), mode, body, seg))
     if not sections:
@@ -983,7 +1289,7 @@ def parse_range(spec, total):
     start = int(m.group(1))
     end = int(m.group(2)) if m.group(2) else (total if "-" in text or "~" in text or "到" in text or "至" in text else start)
     if end == 0:
-        end = total
+        raise ValueError("分段结束编号必须大于 0。若要一直跑到最后一段，请只在起始段后加短横线，例如 2-")
     if not 1 <= start <= end <= total:
         raise ValueError(f"分段范围 {start}-{end} 超出当前总段数（共 {total} 段）")
     return start, end
@@ -1055,7 +1361,7 @@ def extract_shot_meta_ex(header, part, default_sec, bpm):
         m = _LORA_TAG_RE.match(s.lstrip())
         if m:
             trimmed = s.lstrip()
-            val = (m.group(1) or m.group(2) or "").strip()
+            val = _lora_tag_name(m)
             if val:
                 lora_tag = val
             return trimmed[m.end():]
@@ -1063,18 +1369,18 @@ def extract_shot_meta_ex(header, part, default_sec, bpm):
 
     if header:
         for m_lr in _LORA_TAG_RE.finditer(header):
-            v_lr = (m_lr.group(1) or m_lr.group(2) or "").strip()
+            v_lr = _lora_tag_name(m_lr)
             if v_lr:
                 lora_tag = v_lr
         clean_header = _LORA_TAG_RE.sub(" ", header)
-        hm = re.search(r"&\s*(\d+(?:\.\d+)?)\s*([bB]?)\s*&|(\d+(?:\.\d+)?)\s*(s|sec|秒|b|拍)\b", clean_header, re.I)
+        hm = re.search(r"&\s*(\d+(?:\.\d+)?)\s*([bB]?)\s*&|(\d+(?:\.\d+)?)\s*(sec|s|秒|b|拍)(?![A-Za-z0-9])", clean_header, re.I)
         if hm:
             val = float(hm.group(1) or hm.group(3))
             unit = (hm.group(2) or hm.group(4) or "s").lower()
             sec = val * (60 / bpm if unit in ("b", "拍") else 1.0)
-        if re.search(r"@cut@|切镜|\bcut\b", clean_header, re.I):
+        if re.search(r"@cut@|切镜|(?<![A-Za-z0-9])cut(?![A-Za-z0-9])", clean_header, re.I):
             mode = "cut"
-        elif re.search(r"@continue@|续接|\bcontinue\b", clean_header, re.I):
+        elif re.search(r"@continue@|续接|(?<![A-Za-z0-9])continue(?![A-Za-z0-9])", clean_header, re.I):
             mode = "continue"
 
     body = part.strip()
@@ -1188,6 +1494,7 @@ def models_key(prompt, uid):
         next_stack = stack | {nid}
         return [
             k,
+            int(edge[1]),  # Different outputs of a multi-model node may have different weights.
             files,
             {
                 name: look(v, next_stack) if is_link(v) else v
@@ -1227,7 +1534,36 @@ def atomic(path, value):
     os.replace(tmp, path)
 
 
-def reuse(index, parent, i, n):
+def _output_integrity(paths):
+    return {p.name: [p.stat().st_size, _file_sha256(p)] for p in paths}
+
+
+def _verified_outputs(paths, expected, memo=None):
+    """Trust only completed exports, including any lossless partner and tail state."""
+    if not isinstance(expected, dict):
+        return False
+    checks = []
+    for p in paths:
+        item = expected.get(p.name)
+        if not isinstance(item, list) or len(item) != 2 or p.is_symlink() or not p.is_file():
+            return False
+        st = p.stat()
+        if st.st_size <= 0 or st.st_size != item[0]:
+            return False
+        # Same-run memo only. Consecutive rerolls hard-link unchanged files.
+        key = (st.st_dev, st.st_ino or str(p), st.st_size, st.st_mtime_ns)
+        checks.append((p, key, item[1]))
+    if memo is None:
+        memo = {}
+    for p, key, expected_sha in checks:
+        if key not in memo:
+            memo[key] = _file_sha256(p)
+        if memo[key] != expected_sha:
+            return False
+    return True
+
+
+def reuse(index, parent, i, n, lossless=False):
     if not index.is_file():
         return None
     try:
@@ -1238,13 +1574,19 @@ def reuse(index, parent, i, n):
         if source.resolve().parent != parent.resolve():
             return None
         files = [source / f"shot_{i:04d}.{ext}" for ext in ("mp4", "pcm", "safetensors")]
+        if lossless:
+            files.append(source / f"shot_{i:04d}.master.mkv")
+        if any(not p.is_file() or p.stat().st_size <= 0 for p in files):
+            return None
         if any(p.is_symlink() or p.resolve().parent != source.resolve() for p in files):
             return None
         if files[1].stat().st_size != n * 8000:
             return None
         if [[p.stat().st_size, p.stat().st_mtime_ns] for p in files] != record["stats"]:
             return None
-        return files, load_file(str(files[2]), device="cpu")
+        if not _verified_outputs(files, record.get("artifacts")):
+            return None
+        return files, load_file(str(files[2]), device="cpu"), record["artifacts"]
     except Exception as err:
         logging.warning("BUNNY 忽略失效的段缓存 %s", err)
         return None
@@ -1278,22 +1620,105 @@ def _file_sha256(path):
     return h.hexdigest()
 
 
-def _history_shot(row):
+def _active_slots(body, assets, label):
+    return [n for n in _select_pack_seg_slot_ids(body, assets, label)
+            if 1 <= n <= len(assets) and assets[n - 1]]
+
+
+def _scene_ref_plan(row, global_refs, file_memo, tensor_memo):
+    """Resolve only effective slots. Do not keep the decoded per-shot tensors in the plan."""
+    body = row[5]
+    seg = row[6] if len(row) > 6 and isinstance(row[6], dict) else {}
+    pack = "pictures" in seg or "audios" in seg
+    pics = seg.get("pictures") or []
+    auds = seg.get("audios") or []
+    probe = dict(global_refs)
+    local = {}
+    for assets, label, group, prefix in (
+        (pics, "Picture", "ref_images", "ref_image"),
+        (auds, "Audio", "ref_audios", "ref_audio"),
+    ):
+        if assets:
+            probe[group] = {f"{prefix}_{j}": name for j, name in enumerate(assets) if name}
+            local[group] = True
+        elif pack and not re.search(r"<" + label + r"\s+\d+>", body, re.I):
+            probe[group] = {}
+    bound_prompt, source = bind_refs(body, probe)
+    used = _window_video_refs(source, row[4])
+
+    def file_key(path):
+        if _is_tail_placeholder(path):
+            return ["prev_tail"]
+        if path not in file_memo:
+            full, clean = _resolve_input_asset_path(path)
+            file_memo[path] = [clean, _file_sha256(full)]
+        return file_memo[path]
+
+    def tensor_key(group, key, x):
+        # Only original input tensors live for the whole job. Temporary slices
+        # can reuse Python object IDs; cache by source and effective duration.
+        extent = (x.shape[0] if group == "ref_videos" else
+                  x["waveform"].shape[-1] if group == "ref_video_audios" else None)
+        cache_key = (group, id(source[group][key]), extent)
+        if cache_key not in tensor_memo:
+            tensor_memo[cache_key] = digest(x)
+        return tensor_memo[cache_key]
+
+    signatures = {
+        group: {key: (file_key(v) if group in local else tensor_key(group, key, v)) for key, v in slots.items()}
+        for group, slots in used.items() if slots
+    }
+    if used.get("ref_videos"):
+        signatures["video_presentation"] = ["h3.av-ordinal.1", bound_prompt]
+    return dict(signature=digest(signatures), tail=_needs_previous_asset(row),
+                pics=_active_slots(body, pics, "Picture"), auds=_active_slots(body, auds, "Audio"))
+
+
+def _needs_previous_asset(row):
+    seg = row[6] if len(row) > 6 and isinstance(row[6], dict) else {}
+    pics = seg.get("pictures") or []
+    return any(_is_tail_placeholder(pics[k - 1]) for k in _active_slots(row[5], pics, "Picture"))
+
+
+def _history_shot(row, signature=None, plan=None):
     i, at, n, ctx, length, body = row[:6]
     seg = row[6] if len(row) > 6 and isinstance(row[6], dict) else {}
+    recipe = seg.get("recipe") or (plan or {}).get("recipe") or {}
+    # Only weights and model fingerprints affect the pixels, not a shelf rename.
+    rows = recipe.get("rows") or []
+    seed = seg.get("seed")
+    if seed is None and plan and plan.get("seed_mode") != "随机 Random":
+        seed = int(plan["seed"]) + i - 1
     return dict(shot=i, at=at, frames=n, context=ctx, generated=length, prompt=body,
-                pictures=list(seg.get("pictures") or []), audios=list(seg.get("audios") or []))
+                reference=signature, recipe=digest(rows), configured_seed=seed)
 
 
-def _history_manifest(rows, w, h, context, grid, global_refs, song, pack):
-    return dict(version=1, size=[w, h], context=context, grid=bool(grid),
+def _history_manifest(rows, w, h, context, grid, global_refs, song, pack, *,
+                      scene_refs=None, plan=None, output_key=None):
+    if scene_refs is None:
+        fm, tm = {}, {}
+        scene_refs = {r[0]: _scene_ref_plan(r, global_refs, fm, tm) for r in rows}
+    signatures = {str(k): v.get("signature") for k, v in scene_refs.items()}
+    return dict(version=2, size=[w, h], context=context, grid=bool(grid),
                 title=str(pack.get("title") or "") if pack else "",
-                kind="pack" if pack else "script",
-                refs=digest(global_refs), audio=digest(song) if song else None,
-                shots=[_history_shot(row) for row in rows])
+                kind="pack" if pack else "script", output=output_key,
+                lossless=(plan or {}).get("export_quality") == "无损 Lossless",
+                refs=digest(signatures), audio=digest(song) if song else None,
+                shots=[_history_shot(row, signatures[str(row[0])], plan) for row in rows])
 
 
-def _select_history_run(parent, cur_root, manifest, start, end):
+def _needs_previous(row):
+    return bool(row[3] or _needs_previous_asset(row))
+
+
+def _extend_continuous_range(rows, start, end):
+    """Regenerate only dependent downstream shots, stopping at the first independent cut."""
+    while end < len(rows) and _needs_previous(rows[end]):
+        end += 1
+    return end
+
+
+def _select_history_run(parent, cur_root, manifest, start, end, mismatch=None):
     """Use one compatible complete film; never pull different shots from unrelated runs."""
     if start == 1 and end == len(manifest["shots"]):
         return None
@@ -1303,30 +1728,56 @@ def _select_history_run(parent, cur_root, manifest, start, end):
                    if d.is_dir() and not d.is_symlink() and d != cur_root
                    and re.fullmatch(r"\d{8}_\d{6}_[a-f0-9]{10}", d.name)),
                   key=lambda d: d.name, reverse=True)
+    checked = {}
     for d in runs[:200]:
         try:
-            if not (d / "BUNNY_FULL.mp4").is_file():
+            full = d / "BUNNY_FULL.mp4"
+            if not full.is_file() or full.is_symlink() or full.stat().st_size <= 0:
                 continue
-            previous = json.loads((d / "recipe.json").read_text("utf-8")).get("history_manifest")
+            record = json.loads((d / "recipe.json").read_text("utf-8"))
+            if not isinstance(record, dict):
+                continue
+            previous = record.get("history_manifest")
             if not isinstance(previous, dict):
-                # Older releases lack an identity for global reference assets. Do not guess.
                 continue
-            if any(previous.get(k) != manifest.get(k) for k in ("version", "size", "context", "grid", "kind", "title", "refs", "audio")):
+            if any(previous.get(k) != manifest.get(k) for k in
+                   ("version", "size", "context", "grid", "kind", "title", "audio", "output", "lossless")):
                 continue
             a, b = previous.get("shots", []), manifest["shots"]
-            if len(a) != len(b) or any(x != y for num, (x, y) in enumerate(zip(a, b), 1) if not start <= num <= end):
+            if len(a) != len(b):
+                continue
+            prior_seeds = record.get("actual_seeds") or {}
+            def compatible(num, old, new):
+                if start <= num <= end:
+                    return True
+                if not isinstance(old, dict) or not new.get("reference"):
+                    return False
+                # Locking the effective seeds of a reroll changes the stored
+                # configuration but leaves its retained shots reproducible.
+                if new.get("configured_seed") is not None and prior_seeds.get(str(num)) == new.get("configured_seed"):
+                    old = dict(old, configured_seed=new["configured_seed"])
+                return old == new
+            changed = next((j for j, pair in enumerate(zip(a, b), 1) if not compatible(j, *pair)), None)
+            if changed is not None:
+                if mismatch is not None:
+                    mismatch.setdefault("shot", changed)
                 continue
             valid = True
             for row in a:
                 idx = int(row["shot"])
+                if start <= idx <= end:
+                    continue  # Replaced shots are never read from history.
                 paths = [d / f"shot_{idx:04d}.{ext}" for ext in ("mp4", "pcm", "safetensors")]
-                if any(not p.is_file() or p.is_symlink() for p in paths) or paths[1].stat().st_size != int(row["frames"]) * 8000:
+                if manifest.get("lossless"):
+                    paths.append(d / f"shot_{idx:04d}.master.mkv")
+                if (not _verified_outputs(paths, record.get("artifacts"), checked)
+                        or paths[1].stat().st_size != int(row["frames"]) * 8000):
                     valid = False
                     break
             if valid:
                 logging.info("[BUNNY 重抽] 已锁定同一部影片历史: %s", d.name)
                 return d
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return None
 
@@ -1400,7 +1851,7 @@ def _extract_prev_tail_image(prev_tail_frame, state, parent, cur_root, prev_idx,
     )
 
 
-def _try_reassemble_full_film(parent, cur_root, total_seg_count, w, h, final_dest, history_root=None):
+def _try_reassemble_full_film(parent, cur_root, total_seg_count, w, h, final_dest, history_root=None, lossless=False):
     """After a partial/single-segment reroll, splice updated shot(s) with latest sibling shots into BUNNY_FULL.mp4."""
     if total_seg_count <= 1 or not parent.is_dir() or history_root is None:
         return False
@@ -1427,6 +1878,7 @@ def _try_reassemble_full_film(parent, cur_root, total_seg_count, w, h, final_des
                 break
         if idx not in chosen:
             return False
+    imported = []
     try:
         full_list = cur_root / "full_reassemble.ffconcat"
         full_pcm = cur_root / "full_reassemble.pcm"
@@ -1435,21 +1887,32 @@ def _try_reassemble_full_film(parent, cur_root, total_seg_count, w, h, final_des
                 src_mp4, src_pcm = chosen[idx]
                 dst_mp4 = cur_root / f"shot_{idx:04d}.mp4"
                 if src_mp4 != dst_mp4 and not dst_mp4.exists():
+                    imported.append(dst_mp4)
                     link_file(src_mp4, dst_mp4)
                 dst_pcm = cur_root / f"shot_{idx:04d}.pcm"
                 if src_pcm != dst_pcm and not dst_pcm.exists():
+                    imported.append(dst_pcm)
                     link_file(src_pcm, dst_pcm)
                 src_sf = src_mp4.with_suffix(".safetensors")
                 dst_sf = cur_root / f"shot_{idx:04d}.safetensors"
                 if src_sf != dst_sf and src_sf.is_file() and not src_sf.is_symlink() and not dst_sf.exists():
+                    imported.append(dst_sf)
                     link_file(src_sf, dst_sf)
+                if lossless:
+                    master = src_mp4.with_suffix(".master.mkv")
+                    target = dst_mp4.with_suffix(".master.mkv")
+                    if master.is_symlink() or not master.is_file() or master.stat().st_size <= 0:
+                        raise ValueError(f"缺少第 {idx} 段无损母版")
+                    if master != target and not target.exists():
+                        imported.append(target)
+                        link_file(master, target)
                 n_frames = src_pcm.stat().st_size // 8000
                 fl.write(f"file '{dst_mp4.name}'\nduration {n_frames / FPS:.9f}\n")
                 with src_pcm.open("rb") as sp:
                     shutil.copyfileobj(sp, fp)
         tmp = cur_root / "joining_full.tmp.mp4"
         run(
-            "-copyts", "-f", "concat", "-safe", "1", "-i", full_list,
+            "-xerror", "-copyts", "-f", "concat", "-safe", "1", "-i", full_list,
             "-f", "s16le", "-ar", 48000, "-ac", 2, "-i", full_pcm,
             "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
             "-b:a", "256k", "-movflags", "+faststart", tmp,
@@ -1463,10 +1926,65 @@ def _try_reassemble_full_film(parent, cur_root, total_seg_count, w, h, final_des
         logging.info("[BUNNY 单段重抽] 已将重抽段与其余历史段落自动重拼为完整成片 (%d 段)", total_seg_count)
         return True
     except Exception as exc:
+        # A failed full concat must leave a range-only directory. Never remove
+        # the original history or the shots generated by this job.
+        for new_link in imported:
+            new_link.unlink(missing_ok=True)
+        for temp in ("full_reassemble.ffconcat", "full_reassemble.pcm", "joining_full.tmp.mp4"):
+            try:
+                (cur_root / temp).unlink(missing_ok=True)
+            except OSError:
+                pass
         logging.warning("BUNNY 单段重拼完整成片跳过 (%s)", exc)
         return False
 
 
+def _validate_scene_body(idx, body, scene):
+    if not body or body.startswith(("&", "@")):
+        raise ValueError(f"场记包第 {idx} 段（{scene.get('title', idx)}）请填写有效提示词")
+
+
+def _inline_pack(text):
+    if not isinstance(text, str) or not text.lstrip().startswith("{"):
+        return None
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return None  # ordinary script with a leading brace
+    if not isinstance(parsed, dict) or parsed.get("format") != PACK_FORMAT:
+        return None
+    pack = normalize_pack_dict(parsed)
+    if not pack:
+        raise ValueError("场记包没有有效段落")
+    return pack
+
+
+def _preview_grid(unique_id, prompt, extra_pnginfo):
+    # Deck does not own the song input. Inspect the connected H3 node without
+    # evaluating the audio source or changing any existing widget positions.
+    if isinstance(prompt, dict):
+        for node in prompt.values():
+            if not isinstance(node, dict) or node.get("class_type") != "BunnyCombatH3":
+                continue
+            values = node.get("inputs") or {}
+            edge = values.get("plan")
+            if isinstance(edge, (tuple, list)) and edge and str(edge[0]) == str(unique_id):
+                return values.get("song") is None
+    workflow = extra_pnginfo.get("workflow") if isinstance(extra_pnginfo, dict) else None
+    if isinstance(workflow, dict):
+        links = {}
+        for link in workflow.get("links") or []:
+            if isinstance(link, (tuple, list)) and len(link) >= 2:
+                links[str(link[0])] = str(link[1])
+            elif isinstance(link, dict):
+                links[str(link.get("id"))] = str(link.get("origin_id"))
+        for node in workflow.get("nodes") or []:
+            if not isinstance(node, dict) or node.get("type") != "BunnyCombatH3":
+                continue
+            ports = {s.get("name"): s.get("link") for s in node.get("inputs", []) if isinstance(s, dict)}
+            if links.get(str(ports.get("plan"))) == str(unique_id):
+                return ports.get("song") is None
+    return True
 class Deck:
     CATEGORY = "BUNNY / Combat"
     FUNCTION = "prepare"
@@ -1492,16 +2010,20 @@ class Deck:
                 shot_range=("STRING", dict(default="", dynamicPrompts=False)),
                 script_in=("STRING", dict(forceInput=True)),
                 recipe_in=("STRING", dict(forceInput=True)),
+                export_quality=(quality.MODES, dict(default=quality.HIGH)),
+                sampling_profile=(SAMPLING_PROFILES, dict(default="basic")),
             ),
-            hidden=dict(unique_id="UNIQUE_ID", extra_pnginfo="EXTRA_PNGINFO"),
+            hidden=dict(unique_id="UNIQUE_ID", extra_pnginfo="EXTRA_PNGINFO", prompt="PROMPT"),
         )
 
     @classmethod
-    def VALIDATE_INPUTS(cls, seed_mode="固定 Fixed", context_frames="5", **kwargs):
+    def VALIDATE_INPUTS(cls, seed_mode="固定 Fixed", context_frames="5", sampling_profile="basic", **kwargs):
         if seed_mode not in (*SEED_MODES, "", None):
             return "请在画幅与规格台选择「固定」或「随机」种子模式。"
         if str(context_frames or "5") not in CONTEXT_CHOICES:
             return "续接帧数请选择 5 / 22 / 39 / 56。"
+        if sampling_profile not in SAMPLING_PROFILES:
+            return "请选择基础或进阶采样档位。 / Select Basic or Advanced sampling."
         return True
 
     @classmethod
@@ -1528,7 +2050,14 @@ class Deck:
         recipe_in=None,
         unique_id=None,
         extra_pnginfo=None,
+        prompt=None,
+        export_quality="高质量 High",
+        sampling_profile="basic",
     ):
+        if sampling_profile not in SAMPLING_PROFILES:
+            raise ValueError("无效采样档位 / Invalid sampling profile")
+        if export_quality not in quality.MODES:
+            raise ValueError("未识别导出画质，请在 02 重新选择。")
         if isinstance(script_in, str) and script_in.strip():
             script = script_in
         if isinstance(recipe_in, str) and recipe_in.strip("\ufeff \r\n\t"):
@@ -1575,26 +2104,30 @@ class Deck:
             ctx_str = "5"
         sec_val = float(default_sec) if default_sec is not None else 5.0
         sec_val = max(0.5, min(15.0, sec_val))
-        pack_obj = None
-        if isinstance(script, str) and script.lstrip().startswith("{"):
-            try:
-                pack_obj = normalize_pack_dict(json.loads(script))
-            except Exception:
-                pack_obj = None
+        grid_preview = _preview_grid(unique_id, prompt, extra_pnginfo)
+        pack_obj = _inline_pack(script)
         if pack_obj:
             segs = pack_obj["segments"]
             s_idx, e_idx = parse_range(str(shot_range or "").strip(), len(segs))
-            shots_preview = list(timeline_from_segments(segs, sec_val, s_idx, e_idx, ctx_str, True))
+            rows_preview = list(timeline_from_segments(segs, sec_val, 1, len(segs), ctx_str, grid_preview, validate_bodies=False))
+            e_idx = _extend_continuous_range(rows_preview, s_idx, e_idx)
+            shots_preview = rows_preview[s_idx - 1:e_idx]
+            for row in shots_preview:
+                _validate_scene_body(row[0], row[5], row[6])
             preview_target_frames = max((int(row[4]) for row in shots_preview), default=max(5, round(sec_val * FPS) + 1))
         else:
             blocks_preview = split_script_blocks(script)
             if blocks_preview:
                 s_idx, e_idx = parse_range(str(shot_range or "").strip(), len(blocks_preview))
-                shots_preview = list(timeline(script, sec_val, 120.0, s_idx, e_idx, ctx_str, True))
+                rows_preview = list(timeline(script, sec_val, 120.0, 1, len(blocks_preview), ctx_str, grid_preview))
+                e_idx = _extend_continuous_range(rows_preview, s_idx, e_idx)
+                shots_preview = rows_preview[s_idx - 1:e_idx]
                 preview_target_frames = max((int(row[4]) for row in shots_preview), default=max(5, round(sec_val * FPS) + 1))
             else:
                 preview_target_frames = max(5, round(sec_val * FPS) + 1)
         plan_out = dict(
+            export_quality=export_quality,
+            sampling_profile=sampling_profile,
             script=script,
             mp=mp,
             aspect=aspect,
@@ -1662,8 +2195,13 @@ class Infinity:
         sol = bool(plan.get("sol", False) and engine["sol"])
         engine.update(requested=bool(plan.get("sol", False)), active=sol, low=low, low_auto=auto_low, base_seed=base_seed)
         if plan.get("sol") and not sol:
-            logging.warning("BUNNY SOL unavailable, using standard attention")
-        tile, overlap, crf = 256, 64, 12
+            engine["fallback_reason"] = "native_unavailable"
+            logging.warning("BUNNY native SOL unavailable on this ComfyUI/GPU; using standard attention")
+        profile = plan.setdefault("export_quality", quality.HIGH)
+        if profile not in quality.CRF:
+            raise ValueError("无效的导出画质")
+        tile, overlap, crf = 256, 64, quality.CRF[profile]
+        lossless = plan.get("export_quality") == "无损 Lossless"
         context = str(plan.get("context_frames", "5"))
         if context not in CONTEXT_CHOICES:
             context = "5"
@@ -1672,7 +2210,9 @@ class Infinity:
         reuse_shots = True
         global_recipe = plan["recipe"]
         methods = ["er_sde", "euler"]
-        sg = schedule()
+        sampling_profile = plan.setdefault("sampling_profile", "basic")
+        sg = schedule(sampling_profile)
+        engine.update(sampling_profile=sampling_profile, sampling_steps=[len(t) - 1 for t in sg])
         global_stacks = resolve(global_recipe)
         a, b = map(int, plan["aspect"].split(":"))
         scale = math.sqrt(plan["mp"] * 1e6 / (a * b))
@@ -1680,36 +2220,19 @@ class Infinity:
         grid = song is None and timing.startswith("自动")
         pack_obj = normalize_pack_dict(plan.get("pack")) if isinstance(plan.get("pack"), dict) else None
         if pack_obj is None and isinstance(plan.get("script"), str) and plan["script"].lstrip().startswith("{"):
-            try:
-                pack_obj = normalize_pack_dict(json.loads(plan["script"]))
-            except Exception:
-                pack_obj = None
+            pack_obj = _inline_pack(plan["script"])
 
         global_refs = refs_from(kw)
         if pack_obj:
             segs = pack_obj["segments"]
             total_seg_count = len(segs)
             start, end = parse_range(plan.get("shot_range", ""), total_seg_count)
-            all_rows = list(timeline_from_segments(segs, default_sec, 1, total_seg_count, context, grid))
+            all_rows = list(timeline_from_segments(segs, default_sec, 1, total_seg_count, context, grid, validate_bodies=False))
+            requested_end = end
+            end = _extend_continuous_range(all_rows, start, end)
             shots = all_rows[start - 1:end]
-            # Pre-validate all segment asset paths & <Picture N>/<Audio N> tags upfront before GPU sampling!
-            for i, at, n, ctx, length, body, seg in shots:
-                seg_pics = seg.get("pictures") or []
-                seg_auds = seg.get("audios") or []
-                for rp in seg_pics:
-                    if not _is_tail_placeholder(rp):
-                        _resolve_input_asset_path(rp)
-                for ra in seg_auds:
-                    _resolve_input_asset_path(ra)
-                has_pic_tag = bool(re.search(r"<Picture\s+\d+>", body, re.I))
-                has_aud_tag = bool(re.search(r"<Audio\s+\d+>", body, re.I))
-                dummy_refs = dict(
-                    ref_images={f"ref_image_{idx}": True for idx in range(len(seg_pics))} if seg_pics else (global_refs["ref_images"] if has_pic_tag else {}),
-                    ref_audios={f"ref_audio_{idx}": True for idx in range(len(seg_auds))} if seg_auds else (global_refs["ref_audios"] if has_aud_tag else {}),
-                    ref_videos=global_refs["ref_videos"],
-                    ref_video_audios=global_refs["ref_video_audios"],
-                )
-                bind_refs(body, dummy_refs)
+            for row in shots:
+                _validate_scene_body(row[0], row[5], row[6])
         else:
             blocks = split_script_blocks(plan["script"])
             if not blocks:
@@ -1732,9 +2255,22 @@ class Infinity:
                     else:
                         logging.warning("BUNNY 第 %d 段未在配方库找到 LoRA「%s」，已回退跟随全局配方", b_idx, b_lora)
             all_rows = [(*row, inline_seg_map.get(row[0])) for row in timeline(plan["script"], default_sec, 120., 1, total_seg_count, context, grid)]
+            requested_end = end
+            end = _extend_continuous_range(all_rows, start, end)
             shots = all_rows[start - 1:end]
-            for row in shots:
-                bind_refs(row[5], global_refs)
+        # Compute once from actual slots. A missing file in an unrelated draft
+        # invalidates history reuse but must not block an independent range.
+        file_memo, tensor_memo, scene_refs = {}, {}, {}
+        for row in all_rows:
+            try:
+                scene_refs[row[0]] = _scene_ref_plan(row, global_refs, file_memo, tensor_memo)
+            except (ValueError, OSError) as exc:
+                if start <= row[0] <= end:
+                    raise ValueError(f"第 {row[0]} 段素材校验未通过：{exc}") from None
+                scene_refs[row[0]] = dict(signature=None)
+
+        if end != requested_end:
+            logging.info("[BUNNY 重抽] 所选 %d-%d 段会影响后续续接，实际运行 %d-%d 段", start, requested_end, start, end)
 
         # Pre-validate all per-segment LoRA recipes upfront before GPU sampling!
         seg_recipe_map = {}
@@ -1755,25 +2291,58 @@ class Infinity:
         preview_every = 1 if len(shots) <= 20 else 5
         if song and (shots[-1][1] + shots[-1][2]) * song["sample_rate"] > song["waveform"].shape[-1] * FPS + FPS:
             raise ValueError("母带短于选中段落的结束时间，请调整时长")
-        if grid and any(row[3] for row in shots) and "MiniMaxH3MotionContext" not in nodes.NODE_CLASS_MAPPINGS:
+        needs_motion = grid and any(row[3] and all_rows[row[0]-2][4] ==
+                                    all_rows[row[0]-2][2] + all_rows[row[0]-2][3] for row in shots)
+        if needs_motion and "MiniMaxH3MotionContext" not in nodes.NODE_CLASS_MAPPINGS:
             raise ValueError("请加载 ComfyUI-H3-Motion-Context")
+        # Resolve actual SOL status before cache/history matching. ModelPatcher clones do not load weights.
+        base_engine = engine_model(model, low, sol, engine)
+        sol = bool(engine["active"])
         parent = Path(folder_paths.get_output_directory()) / "BUNNY_Combat"
         root = parent / (time.strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:10])
         root.mkdir(parents=True)
         cache = parent / "index"
         cache.mkdir(exist_ok=True)
         sig = [[round(x, 8) for x in t.tolist()] for t in sg]
-        common = digest(["combat.3.5.1", low, sol, engine["kitchen"], models_key(prompt, unique_id), methods, sig, w, h, tile, overlap, crf, context, grid])
-        history_manifest = _history_manifest(all_rows, w, h, context, grid, global_refs, song, pack_obj)
-        history_root = _select_history_run(parent, root, history_manifest, start, end)
+        common = digest(["combat.3.5.4.solguard.sigma", low, sol, engine.get("fallback_reason"), engine["kitchen"], models_key(prompt, unique_id),
+                         methods, sig, w, h, tile, overlap, crf, context, grid, plan.get("export_quality", ""),
+                         "MiniMaxChunkFeedForward" in nodes.NODE_CLASS_MAPPINGS,
+                         bool(low or 0.0 < vram_gb <= 28.5)])
+        history_manifest = _history_manifest(all_rows, w, h, context, grid, global_refs, song, pack_obj,
+                                             scene_refs=scene_refs, plan=plan, output_key=common)
+        mismatch = {}
+        history_root = _select_history_run(parent, root, history_manifest, start, end, mismatch)
+        if start > 1 and _needs_previous(shots[0]) and history_root is None:
+            mismatch_hint = f"候选历史从第 {mismatch['shot']} 段起与当前输入不同。" if mismatch else ""
+            raise ValueError(f"第 {start} 段需要上段尾帧，但找不到兼容的完整历史。{mismatch_hint}请先运行全片建立基线，再按范围重抽；不会自动切镜。")
+        is_partial_range = (start > 1 or end < total_seg_count)
+        force_reroll = bool(str(plan.get("shot_range", "") or "").strip())
+        reroll_salt = secrets.randbelow(2 ** 47 - 1) + 1 if force_reroll else 0
+        lock_seed = (base_seed + reroll_salt) % (2 ** 48) if force_reroll else base_seed
+        engine.update(lock_seed=lock_seed, effective_base_seed=lock_seed)
+        actual_seeds = {}
+        job_artifacts = {}
+        if history_root:
+            previous = json.loads((history_root / "recipe.json").read_text("utf-8"))
+            actual_seeds.update(previous.get("actual_seeds") or {})
+        for row in shots:
+            scene = row[6] or {}
+            seed = int(scene["seed"]) if scene.get("seed") is not None else base_seed + row[0] - 1
+            actual_seeds[str(row[0])] = (seed + reroll_salt) % (2 ** 48) if force_reroll else seed
+        actual_seed_ids = {str(row[0]): row[6]["id"] for row in all_rows
+                           if str(row[0]) in actual_seeds and row[6] and row[6].get("id")}
         atomic(root / "LoRA.json", global_recipe)
         atomic(
             root / "recipe.json",
             dict(
                 engine=engine,
                 plan=plan,
+                actual_seeds=actual_seeds,
+                actual_seed_ids=actual_seed_ids,
                 history_manifest=history_manifest,
                 history_source=history_root.name if history_root else None,
+                requested_range=[start, requested_end],
+                actual_range=[start, end],
                 timing=timing,
                 context=context,
                 tile=tile,
@@ -1795,20 +2364,15 @@ class Infinity:
                 ],
             ),
         )
-        notify(unique_id, dict(reset=True, count=len(shots), base_seed=base_seed))
-        is_partial_range = (start > 1 or end < total_seg_count)
-        force_reroll = bool(str(plan.get("shot_range", "") or "").strip())
-        reroll_salt = secrets.randbelow(2 ** 47 - 1) + 1 if force_reroll else 0
+        notify(unique_id, dict(reset=True, count=len(shots), base_seed=base_seed, lock_seed=lock_seed, engine=engine.copy()))
         if is_partial_range and history_root is None:
             logging.warning("[BUNNY 重抽] 未找到同项目完整历史；仅生成所选范围，不拼接外部影片。旧版本历史请先在本版重建完整成片。")
         total = hits = 0
         state = None
         prev_tail_frame = None
-        base_engine = None
         models = None
         active_stacks = None
         chain = ""
-        refhash = {}
         frames = latent = audio = guide_audio = active_refs = carry = guide = voice = None
         try:
             for j, (i, at, n, ctx, length, body, seg) in enumerate(shots, 1):
@@ -1825,20 +2389,13 @@ class Infinity:
                         state = prev_st
                         chain = prev_chain
                     else:
-                        logging.warning("[BUNNY 单段重抽] 未找到第 %d 段兼容历史尾帧，第 %d 段自动以切镜模式生成", i - 1, i)
-                        ctx = 0
-                        length = h3.align_frame_count(max(22, n))
+                        raise ValueError(f"第 {i - 1} 段尾帧不可用，无法续接第 {i} 段。请先运行全片建立基线。")
                 if j == 1 and i > 1 and not chain and history_root is not None:
                     prev_check = history_root / f"shot_{i - 1:04d}.safetensors"
                     if prev_check.is_file() and not prev_check.is_symlink():
                         chain = _file_sha256(prev_check)
                 keep = max((x for x in (5, 22, 39, 56) if x <= min(int(context), n)), default=min(5, max(1, n)))
-                if isinstance(seg, dict) and seg.get("seed") is not None:
-                    seed = int(seg["seed"])
-                else:
-                    seed = plan["seed"] + i - 1
-                if force_reroll:
-                    seed = (seed + reroll_salt) % (2 ** 48)
+                seed = actual_seeds[str(i)]
                 last = j == len(shots)
                 progress = last or j % preview_every == 0
                 guide_audio = slice_audio(song, at - ctx, length) if song else None
@@ -1849,46 +2406,18 @@ class Infinity:
                 is_pack_seg = isinstance(seg, dict) and ("pictures" in seg or "audios" in seg)
                 seg_pics = (seg.get("pictures") or []) if seg else []
                 seg_auds = (seg.get("audios") or []) if seg else []
-                if is_pack_seg or seg_pics or seg_auds:
-                    has_pic_tag = bool(re.search(r"<Picture\s+\d+>", body, re.I))
-                    has_aud_tag = bool(re.search(r"<Audio\s+\d+>", body, re.I))
-                    # Validate <Picture N>/<Audio N> bounds first via bind_refs before indexing seg_pics/seg_auds!
-                    probe_refs = dict(
-                        ref_images={f"ref_image_{idx}": True for idx in range(len(seg_pics))} if seg_pics else (global_refs["ref_images"] if has_pic_tag else {}),
-                        ref_audios={f"ref_audio_{idx}": True for idx in range(len(seg_auds))} if seg_auds else (global_refs["ref_audios"] if has_aud_tag else {}),
-                        ref_videos=global_refs["ref_videos"],
-                        ref_video_audios=global_refs["ref_video_audios"],
-                    )
-                    _, u_tmp = bind_refs(body, probe_refs)
-                    pic_ids = _select_pack_seg_slot_ids(body, seg_pics, "Picture")
-                    aud_ids = _select_pack_seg_slot_ids(body, seg_auds, "Audio")
-                    pic_sig = (
-                        [
-                            (("__PREV_TAIL__", chain) if _is_tail_placeholder(seg_pics[k - 1]) else version(_resolve_input_asset_path(seg_pics[k - 1])[0]))
-                            for k in pic_ids
-                        ]
-                        if (seg_pics and pic_ids)
-                        else None
-                    )
-                    aud_sig = [version(_resolve_input_asset_path(seg_auds[k - 1])[0]) for k in aud_ids] if (seg_auds and aud_ids) else None
-                    fallback_parts = {}
-                    if not seg_pics and has_pic_tag and u_tmp.get("ref_images"):
-                        fallback_parts["img"] = u_tmp["ref_images"]
-                    if not seg_auds and has_aud_tag and u_tmp.get("ref_audios"):
-                        fallback_parts["aud"] = u_tmp["ref_audios"]
-                    ref_digest = digest([pic_sig, aud_sig, fallback_parts])
-                else:
-                    _, used = bind_refs(body, global_refs)
-                    ids = tuple(tuple(id(x) for x in used[k].values()) for k in ("ref_images", "ref_audios"))
-                    if ids not in refhash:
-                        refhash[ids] = digest(used)
-                    ref_digest = refhash[ids]
+                ref_spec = scene_refs[i]
+                ref_digest = digest([ref_spec["signature"], chain if ref_spec["tail"] else ""])
 
                 key = digest([common, i, body, at, n, ctx, length, seed, ref_digest, seg_stacks, guide_audio, chain if ctx else "cut"])
                 index = cache / (key + ".json")
-                hit = reuse(index, parent, i, n) if reuse_shots and not force_reroll else None
+                hit = reuse(index, parent, i, n, lossless=lossless) if reuse_shots and not force_reroll else None
                 if force_reroll:
                     logging.info("[BUNNY 重抽] 第 %d 段使用新种子 %d，跳过旧缓存", i, seed)
+                if ctx and (not isinstance(state, dict) or ("video" not in state and "frames" not in state)):
+                    raise RuntimeError(f"第 {i} 段续接需要 {ctx} 帧，但上段没有可用上下文；不会降级为切镜。")
+                if ctx and "frames" in state and len(state["frames"]) < ctx:
+                    raise RuntimeError(f"第 {i} 段续接需要 {ctx} 帧，但上段仅保留 {len(state['frames'])} 帧")
                 mode = "切镜" if not ctx else "AV latent" if (isinstance(state, dict) and "video" in state) else "母带锁拍" if song else "原帧"
                 info = dict(
                     shot=i,
@@ -1903,6 +2432,7 @@ class Infinity:
                     profile=seg_recipe["name"],
                     custom_lora=seg_custom_lora,
                     seed=seed,
+                    lock_seed=lock_seed,
                     join=mode,
                     reused=bool(hit),
                 )
@@ -1911,7 +2441,7 @@ class Infinity:
                 begin = time.monotonic()
                 total += n
                 if hit:
-                    files, state = hit
+                    files, state, shot_artifacts = hit
                     prev_tail_frame = None
                     for src in files:
                         link_file(src, root / src.name)
@@ -1923,11 +2453,8 @@ class Infinity:
                 else:
                     if models is None or seg_stacks != active_stacks:
                         models = None
-                        if base_engine is None:
-                            base_engine = engine_model(model, low, sol)
                         models = tuple(patched(base_engine, seg_stacks))
                         active_stacks = seg_stacks
-                    before = stats_sol() if sol else {}
                     carry = guide = None
                     if ctx:
                         if "video" in state:
@@ -1946,7 +2473,7 @@ class Infinity:
                         ref_video_audios=global_refs["ref_video_audios"],
                     )
                     if seg_pics:
-                        pic_ids = _select_pack_seg_slot_ids(body, seg_pics, "Picture")
+                        pic_ids = ref_spec["pics"]
                         active_refs["ref_images"] = {
                             f"ref_image_{k - 1}": (
                                 _extract_prev_tail_image(prev_tail_frame, state, parent, root, i - 1, w, h, i, history_root)
@@ -1956,14 +2483,10 @@ class Infinity:
                             for k in pic_ids
                         }
                     if seg_auds:
-                        aud_ids = _select_pack_seg_slot_ids(body, seg_auds, "Audio")
+                        aud_ids = ref_spec["auds"]
                         active_refs["ref_audios"] = {f"ref_audio_{k - 1}": _load_seg_audio(seg_auds[k - 1]) for k in aud_ids}
                     frames, latent = render(*models, clip, video_vae, audio_vae, active_refs, body, w, h, length, guide, guide_audio, seed, sg, methods, tile, overlap, carry, shot_no=i, low_vram=low)
                     del active_refs
-                    if sol and before:
-                        after = stats_sol()
-                        info["engine"]["calls"] = sum(after.get(k, 0) - before.get(k, 0) for k in ("producer", "sparse"))
-                        info["engine"]["errors"] = after.get("errors", 0) - before.get("errors", 0)
                     del carry, guide, state
                     if len(frames) < ctx + n or frames.shape[1:3] != (h, w):
                         raise ValueError(f"H3 解码帧数或尺寸不符 {frames.shape}")
@@ -1987,27 +2510,48 @@ class Infinity:
                     check = root / f"shot_{i:04d}.safetensors"
                     save_file(state, str(check))
                     files = [part, part.with_suffix(".pcm"), check]
-                    atomic(index, dict(run=root.name, stats=[[p.stat().st_size, p.stat().st_mtime_ns] for p in files]))
-                chain = _file_sha256(files[2])
+                    if lossless:
+                        master = part.with_suffix(".master.mkv")
+                        if not master.is_file() or master.is_symlink() or master.stat().st_size <= 0:
+                            raise RuntimeError(f"第 {i} 段无损母版没有成功写出")
+                        files.append(master)
+                    shot_artifacts = _output_integrity(files)
+                    atomic(index, dict(run=root.name, artifacts=shot_artifacts,
+                                       stats=[[p.stat().st_size, p.stat().st_mtime_ns] for p in files]))
+                job_artifacts.update(shot_artifacts)
+                chain = shot_artifacts[files[2].name][1]
                 guide_audio = None
                 # Every segment (including a cache hit) reaches the same release boundary.
                 info["cleanup"] = purge_vram_and_ram(f"段{i}·步5本段完成->全清显存与内存准备下一段", unload_models=True, trim_ram=True)
                 info.update(stat(), elapsed=round(time.monotonic() - begin, 2), total=total, hits=hits)
-                logging.info("BUNNY 完成 %s", info)
-                with (root / "run.jsonl").open("a", encoding="utf8") as f:
-                    print(json.dumps(info, ensure_ascii=False), file=f)
+                info["generated_total"] = total
                 event = dict(status=info, current=metadata(part))
                 if acc:
                     event["cumulative"] = metadata(acc)
                 if last:
                     final = root / "BUNNY_FULL.mp4"
-                    reassembled = bool(is_partial_range and _try_reassemble_full_film(parent, root, total_seg_count, w, h, final, history_root))
+                    reassembled = bool(is_partial_range and _try_reassemble_full_film(parent, root, total_seg_count, w, h, final, history_root, lossless=lossless))
                     if not reassembled:
                         if is_partial_range:
                             final = root / f"BUNNY_RANGE_{start:04d}-{end:04d}.mp4"
                         link_file(acc, final)
                     event["range_only"] = bool(is_partial_range and not reassembled)
+                    event["requested_range"] = [start, requested_end]
+                    event["actual_range"] = [start, end]
+                    if reassembled:
+                        info["total"] = sum(row[2] for row in all_rows)
+                        job_artifacts = {**previous["artifacts"], **job_artifacts}
+                    elif history_root:
+                        actual_seeds = {str(row[0]): actual_seeds[str(row[0])] for row in shots}
+                        actual_seed_ids = {k: v for k, v in actual_seed_ids.items() if k in actual_seeds}
+                    info.update(actual_seeds=actual_seeds, actual_seed_ids=actual_seed_ids)
+                    event.update(actual_seeds=actual_seeds, actual_seed_ids=actual_seed_ids)
                     event["final"] = metadata(final)
+                    if crf == 0:
+                        event["master"] = metadata(_assemble_master(root, final))
+                    record = json.loads((root / "recipe.json").read_text("utf-8"))
+                    record.update(actual_seeds=actual_seeds, actual_seed_ids=actual_seed_ids, artifacts=job_artifacts)
+                    atomic(root / "recipe.json", record)
                     all_mp4s = sorted(root.glob("shot_*.mp4"))
                     event["all_shots"] = [
                         dict(shot=int(re.search(r"(\d+)", sp.stem).group(1)), file=metadata(sp))
@@ -2021,6 +2565,9 @@ class Infinity:
                             (root / item).unlink(missing_ok=True)
                         except OSError:
                             pass
+                logging.info("BUNNY 完成 %s", info)
+                with (root / "run.jsonl").open("a", encoding="utf8") as f:
+                    print(json.dumps(info, ensure_ascii=False), file=f)
                 notify(unique_id, event)
         finally:
             models = None
@@ -2065,7 +2612,7 @@ class PackDeck:
         except Exception as exc:
             raise ValueError(f"场记包 JSON 格式异常: {exc}") from None
         if not norm:
-            return ("",)
+            raise ValueError("场记包没有有效段落，请检查 JSON 格式与 segments")
         return (json.dumps(norm, ensure_ascii=False, separators=(",", ":")),)
 
 
@@ -2092,12 +2639,10 @@ class ScriptDeck:
 
     def emit(self, script="", pack_in=None):
         if isinstance(pack_in, str) and pack_in.strip():
-            try:
-                norm = normalize_pack_dict(json.loads(pack_in))
-                if norm:
-                    return (json.dumps(norm, ensure_ascii=False, separators=(",", ":")),)
-            except Exception:
-                pass
+            norm = normalize_pack_dict(json.loads(pack_in))
+            if not norm:
+                raise ValueError("输入的场记包没有有效段落")
+            return (json.dumps(norm, ensure_ascii=False, separators=(",", ":")),)
         return (str(script or ""),)
 
 
@@ -2178,11 +2723,7 @@ class PlayerDeck:
                 for sp in shots
                 if re.search(r"(\d+)", sp.stem)
             ]
-            target_shot = last_status.get("shot") if isinstance(last_status, dict) else None
-            target_mp4 = (run_dir / f"shot_{int(target_shot):04d}.mp4") if target_shot is not None else None
-            event["current"] = metadata(target_mp4 if (target_mp4 and target_mp4.is_file()) else shots[-1])
-            if isinstance(last_status, dict) and int(last_status.get("count") or 0) < len(shots) and target_shot is not None:
-                event["rerolled_shot"] = int(target_shot)
+        _restore_film_state(event, run_dir, shots)
         acc = sorted(run_dir.glob("through_*.mp4"))
         if acc:
             event["cumulative"] = metadata(acc[-1])

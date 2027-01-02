@@ -1,22 +1,52 @@
-# BUNNY Combat | H3 模块化电影工作站
+# BUNNY Combat 3.5.4 · H3 模块化电影工作站
 
-**不止无限续接，更重要的是让 LoRA 配方和整部影片的场记可以复用。**
+[English](README_EN.md) · [工作站完整 ZIP 下载](https://github.com/aa335615543-ux/BUNNY-Combat/raw/refs/heads/main/releases/BUNNY-Combat-3.5.4.zip) · [独立 Skill ZIP 下载](https://github.com/aa335615543-ux/BUNNY-Combat/raw/refs/heads/main/skills/bunny-pack-universal-skill.zip) · [更新清单](CHANGELOG_3.5.4.md)
 
-BUNNY Combat 是面向 MiniMax H3 的 ComfyUI 自定义节点与工作流。把每次调好的 LoRA 配比、镜头提示词、参考素材和切镜/续接设置做成可复用的生产资产，而不是每次从头编辑节点。适用于武戏、动漫、文戏以及多段叙事视频。
+BUNNY Combat 是面向 MiniMax H3 的 ComfyUI 自定义节点与工作流，用来管理镜头、参考素材、两采 LoRA 配方、跨段续接和成片。
 
-[English](README_EN.md) | [下载配套 Skill ZIP](https://github.com/aa335615543-ux/BUNNY-Combat/raw/refs/heads/main/skills/bunny-pack-universal-skill.zip)
+## 3.5.4 更新摘要（相较 GitHub 3.5.1）
 
-**联合创作：[四只兔子 / FourBunny](https://space.bilibili.com/49344623) × [北川疯_BCFeng](https://space.bilibili.com/13295626)**
+- **采样模式：** 基础 7+4 与进阶 12+3，自定义 Sigma 独立于导出画质。
+- **成片画质：** 高质量 CRF 4、兼容 CRF 12、无损 FFV1/PCM 母版；导出副本的自适应低对比度网格修正。
+- **渲染兼容：** ComfyUI 原生 SOL、接口和旧 KJ 保护、回退原因提示；Video VAE 固定 256/64，保留分段显存清理和低显存分块。
+- **重抽与缓存：** 实际依赖驱动的重抽范围、段种子锁定、实际参考/模型/音轨及输出完整性校验、重拼与历史恢复修复。旧历史仍可查看；新版本先跑短片全片建立兼容基线。
+- **场记与配方：** 保留素材槽编号，修复上传/切段异步覆盖、外部配方导入和分段配方匹配、时长/切镜解析、二次分发及双语显示。
+- **音视频参考与放映：** 视频原声独立 `<VideoAudio N>`、音视频参考按有效帧数对齐、A1–A3 默认展开、三联对比，以及实时预览、最终成片和任务历史修复。
+- **场记打包 Skill 同步升级：** 专属配方优先、全局继承修复，文件名精确匹配与歧义提示，真实 SHA-256 校验，保留空槽/段 ID/段种子，兼容旧版时长和切镜标签、含 @ 的配方名、空槽引用检查；ZIP 上限 256 MiB / 320 个文件 / 单文件 128 MiB。独立 Skill ZIP 可直接拖入支持 Skill 的智能体安装。
 
-## V3.5.1 更新（2026-12-30）
+完整 37 项修复及补充见 [更新清单](CHANGELOG_3.5.4.md)。本次兼容补丁已通过源码、工作流迁移、采样与 SOL 回退的模拟核查；尚未进行整包真实 GPU 回归，请先用短片验证自己的环境。
 
-- **纯文生兼容**：没有参考图也可正常运行；导入图片自动激活对应参考节点，清空后自动旁路。
-- **单段 / 区间重抽**：显式选择范围时使用新种子；只从同项目兼容的完整历史拼接，未选中片段保留。无兼容历史时仅输出选中范围。升级后先生成一次完整基线，再重抽。
-- **低显存优化**：具备 MiniMaxLowVRAMAttention 时，16.5 GiB 及以下自动启用 8 组注意力分块；采样、解码、缓存命中和跨段边界主动卸载，AV latent、尾帧与尾部音频独立存放 CPU。
-- **真机回归**：RTX 4070 Ti 12GB / ComfyUI 0.47.0，320×320 双段（39帧）纯文字→参考图续接、单段重抽、区间重抽三轮均通过；三次成片音画均 1.625 秒，峰值 11.26 GiB，段末约 3.32–3.68 GiB，未发生 OOM。高分辨率长片仍受硬件限制。
-- 保持原双采策略、公开起步配方、场记包 Skill、中文/English 切换与许可证。@continue@ 的 AV latent 续接需要 ComfyUI-H3-Motion-Context。
+## 从旧版升级
 
-[下载 V3.5.1 源码 ZIP](https://github.com/aa335615543-ux/BUNNY-Combat/archive/refs/tags/v3.5.1.zip)
+1. 备份工作流、`recipes/` 和自己改动过的配置。先退出 ComfyUI。把旧节点目录移到 `custom_nodes` 以外，保留原有输入、输出和模型。
+2. 将解压后的 `BUNNY-Combat-3.5.4` 目录改名为 `BUNNY_Combat` 并放在 `ComfyUI/custom_nodes/`。确认 `__init__.py`、`recipe.py`、`quality.py`、`web/` 同级。只保留一份插件，避免嵌套两层目录。按需恢复个人配方。
+3. 按下文核对模型和依赖。重启 ComfyUI，强制刷新浏览器，优先载入包内 `workflows/BUNNY_Combat.json`。02 应显示三档导出画质。旧版 11 个参数的模板会补上高质量默认值，个人工作流建议另存副本。
+4. 先清空运行范围，用短片全跑一次。旧成片仍在 05 可查看。新质量设置只影响新生成的文件，旧 MP4 不会自动修复。要在同一项目中重抽，先用相同画质建立完整基线。
+
+## 02 导出画质
+
+| 选项 | 文件 | 用途 |
+| --- | --- | --- |
+| 高质量 High（默认） | H.264 MP4、CRF 4、AAC | 适合烟雾、天空、暗部和大面积渐变。先在导出副本上减弱重复的低对比度 8 像素网格，再编码。文件比兼容模式大，CPU 编码较慢。 |
+| 无损 Lossless | 同样的高质量 MP4，另存 FFV1 + PCM 的 MKV 母版 | 用于剪辑、归档和检查编码前图像。保留 VAE 输出量化到 8 位 RGB 后的原始像素与 48 kHz 双声道 PCM，不做网格处理。源帧已有的纹理会保留。 |
+| 兼容 Standard | H.264 MP4、CRF 12、AAC | 沿用旧版编码方式，体积较小，平滑区域的方块可能更明显。 |
+
+三档均按 24 fps 输出。无损模式会同时写入分段母版和成片母版，长片先预留磁盘。在 05 使用「下载母版」，或从 `output/BUNNY_Combat/<任务目录>/` 取 `BUNNY_FULL.master.mkv` 或对应的范围母版。浏览器预览播放 MP4。判断画质请以下载的文件为准，04 实时预览和社交平台转码可能另有损失。高质量模式针对周期性网格，无法恢复源图已经丢失的细节。
+
+## 场记、续接与选片
+
+- 保持素材槽号。正文引用 `<Picture 2>` 时可以留空 P1。覆盖多段前先核对失效引用。目录可按 `01_5s_cut`、`02_10s_continue` 命名。裸 JSON 引用外部配方时，改用含相应文件的 ZIP。
+- 02 默认段时长可设 1–15 秒，分段卡可设 0.5–15 秒。指定范围如 `2` 或 `2-4` 会换种重抽，连续依赖的下游镜头会自动纳入。排队前确认显示的实际范围。独立切镜没有兼容历史时只生成范围片。需要上游尾帧时须先有兼容全片。
+- 在确认满意的结果后使用「锁上次种子」，将实际种子写回段卡并清空重抽范围。保留选片时请连同工作流一起保存。若要换用全局种子，先清除段种子。纯文本模式只能锁基准值，不能逐段保存混合历史。模型、配方、素材和运行环境也会影响复现。
+- 分发工作流会包含脚本、配方配置和素材路径清单，发布前请核对其中的个人信息。此功能不会自动附上模型和私人媒体文件。要连同素材交付，请使用场记包。
+- VAE 保持 256/64。SOL 使用原生内核，实际路径以运行日志为准。使用潜空间续接时需有 ComfyUI-H3-Motion-Context。未用到该能力的切镜和像素续接可独立运行。
+
+## 参考视频与多音轨
+
+- 原模板有 9 个图片槽和 3 个独立音频槽，空槽默认旁路。引用时按界面编号填写 `<Picture 9>`、`<Audio 3>` 等。场记卡分段素材与渲染核心全局输入同时存在时，同类分段素材优先。
+- 需要参考视频时，在 H3 渲染核心连接 `video_1` 或 `video_2`。输入是已按 24 fps 取样的 RGB 帧序列，每路至少 5 帧。视频原声分别连接 `video_audio_1`、`video_audio_2`，同号视频必须存在。要使用原声，请明确填写 `<VideoAudio 1>` 或 `<VideoAudio 2>`，画面引用使用 `<Video 1>` 或 `<Video 2>`。独立音频仍用 `<Audio 1>` 到 `<Audio 3>`，不用为视频原声手动加序号。
+- 参考视频超过当前生成窗口时，按 H3 可用的 5、22、39、56 等帧数向下对齐，配对原声同步截取。参考音频与最终输出母带是不同输入。连接渲染核心的 `song` 作为输出母带时，长度需覆盖所选段的最后一帧。
+- 长视频请留足硬盘空间。选择「无损」会同时保存原始 8 位 RGB 母版和高质量 MP4。使用 56 帧续接、增加参考素材或提高 MP 都会影响内存需求，不能依据显卡型号单独判断能否跑通。
 
 ## 两个核心功能
 
@@ -42,30 +72,30 @@ BUNNY Combat 是面向 MiniMax H3 的 ComfyUI 自定义节点与工作流。把�
 - 翡翠绿 / 黑曜绯红两种主题，可切换三联对比放映及手动显存清理。
 - **中文 / English**：工作站标题栏点击按钮即时切换界面主要标签、工具提示和操作弹窗，语言偏好保存在浏览器。不修改提示词、模型名、实际配方或场记数据。部分原生 ComfyUI 组件及后端异常可能保留中文。
 
-## 附赠：BUNNY Pack Universal Skill v1.1.0
+## 附赠：BUNNY Pack Universal Skill
 
-**[点击下载 BUNNY Pack Skill（ZIP）](https://github.com/aa335615543-ux/BUNNY-Combat/raw/refs/heads/main/skills/bunny-pack-universal-skill.zip)**
+**[点击下载 BUNNY Pack Skill（ZIP）](skills/bunny-pack-universal-skill.zip)**
 
 下载后无需手动解压，直接将 ZIP 拖入支持 Skill 的智能体，并告诉它「安装这个 Skill」。随后即可让智能体将各段提示词、专属参考图/音频、时长、CUT/CONTINUE 和独立 LoRA 配方打包为 `.bunnypack.zip`，直接导入工作流的 00 场记包节点。
 
 内置自动去重、素材引用完整性校验；打包器仅依赖 Python 3 标准库，无需第三方包或外部 API。
 
 ## 安装
-1. 将整个仓库置于 `ComfyUI/custom_nodes/BUNNY_Combat/`（ZIP 解压后保持 __init__.py、recipe.py、default.json 和 web/ 同级；若从 GitHub clone，仓库目录即该节点）。
-2. 确保 ComfyUI 版本包含 MiniMax H3 原生节点以及 ComfyUI-KJNodes（ModelPreviewOverrideKJ、Set/Get）、Sigma Shift 节点。需可调用 FFmpeg，Python 环境需 psutil、safetensors、torch、aiohttp（后三者一般随 ComfyUI）。
+1. 将整个仓库置于 `ComfyUI/custom_nodes/BUNNY_Combat/`（ZIP 解压后保持 __init__.py、recipe.py、default.json、quality.py 和 web/ 同级；若从 GitHub clone，仓库目录即该节点）。
+2. 建议使用 ComfyUI 0.44.0 或更高版本，确认包含 MiniMax H3 原生节点以及 ComfyUI-KJNodes（ModelPreviewOverrideKJ、Set/Get）、Sigma Shift 节点。需可调用 FFmpeg（libx264、AAC，母版还需要 FFV1、PCM 和 MKV）。在 ComfyUI 使用的 Python 环境中安装 requirements.txt，另需随 ComfyUI 提供的 safetensors、torch、aiohttp。
 3. 将下列权重放入对应 ComfyUI 模型目录，或在节点里改为自己的兼容模型：
    - H3 UNet: `minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors`
    - CLIP: `qwen3vl_32b_minimax_h3_int8_convrot.safetensors`
    - Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`
    - Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`
    - TAEH3 预览: `taeh3.safetensors`
-   - 启动示例配方需要 `minimax_h3_fl2v_turbo_8step_v1.2_768p_pruned_avg_rank_24_bf16.safetensors` 和 `minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy_resized_avg_rank_21_bf16.safetensors`。若文件版本不同，请通过配方台重新选择模型以刷新指纹；不要简单地修改哈希。
+   - 启动示例配方需要 `minimax_h3_fl2v_turbo_8step_v1.2_768p_pruned_avg_rank_24_bf16.safetensors` 和 `minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy_resized_avg_rank_21_bf16.safetensors`。若文件版本不同，请通过配方台重新选择模型以刷新指纹。
 4. 重启 ComfyUI，刷新浏览器，拖入 `workflows/BUNNY_Combat.json`。旧版本升级前先备份本地 recipes 与工作流；不要在 custom_nodes 中重复保留同名节点副本。
 
 ## 快速上手
 - 00：导入 `examples/Starter_Scene.bunnypack.zip`，或粘贴自定义分段脚本。
 - 01：选择自己的角色/场景参考图或音频，绑定到相应段；非必要槽位旁路。参考编号与提示词一致。
-- 02：设定 MP、画幅、种子、续接帧及分段范围。本分享模板默认 0.4MP、16:9、低显存模式开启。
+- 02：设定 MP、画幅、种子、续接帧及分段范围。本分享模板默认 0.4MP、16:9、低显存开关关闭、SOL 自动开启、导出高质量。显存不超过 16.5 GiB 且有对应节点时，运行中可能自动启用低显存。
 - 03：读取或新建 LoRA 配方，选择文件、分别调整两采权重并保存。示例仅为两采加速配置，不是随附武戏/动漫/文戏成品配方。
 - 排队生成，在 04/05 审核实时、当前、累计和最终画面。先用少量短段确认模型、成片和显存，长任务再逐步提升分辨率与时长。
 
@@ -88,10 +118,16 @@ BUNNY Combat 是面向 MiniMax H3 的 ComfyUI 自定义节点与工作流。把�
 - `使用说明.md`：与 README 一致的中文说明，供内置导出使用。
 
 ## 注意
-“无限流”是分段渲染与拼接机制，不代表单次模型无限长度，也不保证任意显卡和任意分辨率均不爆显存。机器必须有足够的磁盘、RAM、VRAM；旧版连续片段的结尾可能出现音画截断，建议先用短片测试台词和接缝。本版本包含 V3.3 节点与独立的双语显示层。
+“无限流”是分段渲染与拼接机制，不代表单次模型无限长度，也不保证任意显卡和任意分辨率均不爆显存。机器必须有足够的磁盘、RAM、VRAM；旧版连续片段的结尾可能出现音画截断，建议先用短片测试台词和接缝。本版本包含 V3.5.4 节点与独立的双语显示层。
 
 ## 许可
 
 本项目采用与 MiniMax H3 Community License 一致的许可条款，详见 [LICENSE](LICENSE) 与 [H3 官方许可](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE)。
 
 **联合创作：[四只兔子 / FourBunny](https://space.bilibili.com/49344623) × [北川疯_BCFeng](https://space.bilibili.com/13295626)**
+
+## 采样档位与 SOL 兼容补丁
+
+- 02 新增基础 7+4（默认）与进阶 12+3，两档独立于导出画质。进阶 Sigma 曲线来源：[Acheng琢影 / Mr.CheerFul (Acheng)](https://space.bilibili.com/152078897)，一采 er_sde 12 步，二采 Euler 3 步，衔接 0.453，无新噪声。旧 3.5.3 档位与旧 3.5.4 画质设置在加载时分别保留。
+- SOL 会检查原生节点接口及既有注意力补丁，旧 KJ 不兼容时保留低显存路径，自动回退并显示原因。并非所有 GPU 都支持原生 SOL。
+- 采样档位、实际 SOL 状态与画质均参与缓存识别；修改其中任一项后请先全片运行建立兼容基线。原片依然可在历史查看。VAE 解码仍为 256/64。

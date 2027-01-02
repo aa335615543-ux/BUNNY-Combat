@@ -1,6 +1,6 @@
 {
   "package_name": "BUNNY_Combat",
-  "version": "3.5.1-SafeReroll",
+  "version": "3.5.4",
   "comfyui_core_requirement": {
     "python_module": "comfy_extras.nodes_minimax_h3",
     "recommended_version": ">=0.44.0",
@@ -16,7 +16,8 @@
   "python_dependencies": [
     "psutil",
     "safetensors",
-    "aiohttp"
+    "aiohttp",
+    "numpy"
   ],
   "system_binaries": [
     "ffmpeg"
@@ -103,5 +104,44 @@
     ],
     "default_recipe_loras_note": "公开模板仅含两款加速 LoRA；缺失或版本不同请在配方台重新选择本地文件并核对指纹。"
   },
-  "memory_notes": "<=16.5GiB 自动启用已安装的 MiniMaxLowVRAMAttention；每段（含缓存复用）统一卸载；AV latent/尾帧独立 CPU 存储。"
+  "memory_notes": "<=16.5GiB 自动启用已安装的 MiniMaxLowVRAMAttention；每段（含缓存复用）统一卸载；AV latent/尾帧独立 CPU 存储。 Video VAE uses fixed tile=256, overlap_min=64; no automatic 192 cap.",
+  "optional_native_sol": {
+    "node_id": "BlockSparseAttention",
+    "display_name": "Model Sparse Attention",
+    "method": "sol-attn",
+    "recommended_comfyui_version": ">=0.44.0",
+    "backend": "comfy-kitchen CUDA; device-specific sol_attn_is_available and sol_attn_chunked required",
+    "fallback": "Preserve existing attention path if native kernel or interface is missing, or conflict with existing attention patches / legacy KJ block-forward. Log and display the reason."
+  },
+  "export_quality": {
+    "default": "高质量 High",
+    "mp4": "libx264 + AAC, 24 fps",
+    "lossless_master": "FFV1 (8-bit RGB stored as BGR0) + PCM s16le, MKV",
+    "standard": "CRF 12",
+    "high": "CRF 4 + adaptive grid correction"
+  },
+  "sampling_profiles": {
+    "default": "basic",
+    "basic": {
+      "steps": [
+        7,
+        4
+      ],
+      "samplers": [
+        "er_sde",
+        "euler"
+      ]
+    },
+    "advanced": {
+      "steps": [
+        12,
+        3
+      ],
+      "samplers": [
+        "er_sde",
+        "euler"
+      ],
+      "sigma_bridge": 0.453
+    }
+  }
 }
